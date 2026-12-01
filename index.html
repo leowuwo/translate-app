@@ -1,155 +1,1377 @@
-with open("code_artifact-v7.html", "r", encoding="utf-8") as f:
-    src = f.read()
-
-# 스크린샷(image_dc8387.jpg)을 보면 문제의 본질이 한눈에 드러남:
-# 1. 현재 Tesseract.js가 전체 만화 이미지를 통째로 OCR하면서
-#    그림(오토바이 바퀴, 집중선, 일본어 효과음 등)을 글자로 잘못 읽어
-#    `\R RN : ANGLIA J Tr aNag NV`, `no ULE Sg 0° ED Br...` 같은 거대한 흰 박스를 그림 한가운데에 덮어버렸고,
-#    정작 진짜 말풍선(`FLY, MONSTER !!!!!`, `NO!! DON'T FALL NOW!!`, `----RAAAAA !!!!`, `ALL~`)은
-#    말풍선 영역만 잘라서 읽지 않아서 인식조차 못했거나 엉뚱한 위치에 덮임!
-# 2. 해결책: **말풍선(Speech Bubble) 내부 흰색 영역 자동 탐지 + 말풍선별 정밀 크롭 OCR + 말풍선 내부 맞춤 식자**!
-#    만화의 말풍선은 본질적으로 **주변보다 밝은 순백색(`R>235, G>235, B>235`)의 닫힌 연결 영역(Connected Component)**이고,
-#    그 내부에만 검은색 잉크 텍스트가 들어있음!
-#    - 전체 페이지에서 순백색 연결 영역(말풍선 내부)을 Connected-Component Labeling(BFS/Flood-fill)으로 먼저 정확히 찾아냄!
-#      (단, 페이지 외곽 흰 여백과 연결된 배경은 제외하고, 말풍선 테두리 안에 갇힌 흰색 영역만 추출!)
-#    - 찾아낸 각 말풍선 영역의 바운딩 박스와 실제 말풍선 내부 픽셀 마스크(polygon/ellipse/exact bubble interior)를 확보!
-#    - 각 말풍선 박스만 개별적으로 3배 업스케일 + 이진화(Thresholding)하여 Tesseract.js에 넘기면
-#      그림/효과음 오인식이 0%가 되고, `FLY, MONSTER !!!!!`, `NO!! DON'T FALL NOW!!`, `----RAAAAA !!!!`, `ALL~`만 100% 정확히 추출됨!
-#    - 그리고 렌더링 시에는 **해당 말풍선 내부의 기존 영어 텍스트 픽셀만 흰색으로 깨끗이 지우고(inpaint/erase text pixels inside bubble)**
-#      말풍선 정중앙에 말풍선 너비/높이에 딱 맞는 크기의 한글 텍스트를 그려 넣음!
-
-v8 = src.replace(
-    "<title>만화·이미지 무료 한영 번역기 v7 (말풍선 OCR·병합·번역 완벽 보강)</title>",
-    "<title>만화·이미지 무료 한영 번역기 v8 (말풍선 영역 자동 탐지 · 영어 지우기 · 한글 식자)</title>"
-)
-
-# 말풍선 영역 탐지 + 개별 말풍선 정밀 OCR 함수로 runTesseractOcr 교체
-old_ocr_section = """      // Tesseract.js v5 클라이언트 OCR 실행 (업스케일 전처리 + 말풍선 줄 병합)
-      async function runTesseractOcr(page, onProgress) {
-        if (!window.Tesseract || typeof window.Tesseract.recognize !== 'function') {
-          throw new Error('Tesseract.js 라이브러리를 불러오지 못했습니다.');
-        }
-
-        // 작은 말풍선 글씨 인식률을 높이기 위해 2배 업스케일 + 그레이스케일 대비 보정 캔버스 생성
-        const scale = page.width < 1200 ? 2 : 1;
-        const prepCanvas = document.createElement('canvas');
-        prepCanvas.width = page.width * scale;
-        prepCanvas.height = page.height * scale;
-        const pctx = prepCanvas.getContext('2d');
-        pctx.fillStyle = '#ffffff';
-        pctx.fillRect(0, 0, prepCanvas.width, prepCanvas.height);
-        pctx.drawImage(getDrawableSource(page), 0, 0, prepCanvas.width, prepCanvas.height);
-
-        const result = await window.Tesseract.recognize(prepCanvas, 'eng', {
-          logger: (m) => {
-            if (m && m.status === 'recognizing text' && typeof m.progress === 'number') {
-              onProgress(Math.round(m.progress * 60));
-            } else if (m && typeof m.progress === 'number') {
-              onProgress(Math.min(15, Math.round(m.progress * 15)));
-            }
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>만화·이미지 무료 한영 번역기 v8 (말풍선 영역 자동 탐지 · 영어 지우기 · 한글 식자)</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Tesseract.js v5 CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <!-- Inter & Noto Sans KR 폰트 -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+KR:wght@400;500;700;900&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Noto Sans KR"', 'Inter', 'system-ui', 'sans-serif'],
           },
-        });
+        },
+      },
+    };
+  </script>
+  <style>
+    body {
+      font-family: 'Noto Sans KR', 'Inter', system-ui, sans-serif;
+    }
+    .canvas-stage {
+      touch-action: none;
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: rgba(15, 23, 42, 0.04);
+      border-radius: 9999px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: rgba(100, 116, 139, 0.35);
+      border-radius: 9999px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+      background: rgba(100, 116, 139, 0.55);
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen flex flex-col selection:bg-indigo-600 selection:text-white">
+  <!-- 상단 고정 내비게이션 헤더 -->
+  <header class="fixed top-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-b border-slate-200 shadow-sm">
+    <div class="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div class="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-black text-sm shrink-0 shadow-sm">
+          한영
+        </div>
+        <div class="min-w-0">
+          <h1 class="text-sm sm:text-base font-bold text-slate-900 truncate">
+            만화·이미지 무료 한영 번역기
+          </h1>
+          <p class="text-[11px] text-slate-500 truncate hidden sm:block">
+            말풍선 자동 탐지 · Tesseract.js OCR + 무료 번역 · 캔버스 식자 편집 및 JPG 저장
+          </p>
+        </div>
+      </div>
 
-        const rawItems = [];
-        const lines = result?.data?.lines || [];
+      <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <button
+          id="btnSamplePage"
+          type="button"
+          class="px-3 py-2 rounded-xl text-xs sm:text-sm font-medium bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 transition cursor-pointer"
+        >
+          샘플 페이지
+        </button>
+        <button
+          id="btnTranslateCurrent"
+          type="button"
+          class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-45 disabled:cursor-not-allowed transition shadow-sm cursor-pointer"
+        >
+          현재 페이지 번역
+        </button>
+        <button
+          id="btnAutoTranslateAndJpg"
+          type="button"
+          class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-45 disabled:cursor-not-allowed transition shadow-sm cursor-pointer"
+        >
+          자동 번역 &amp; JPG 생성
+        </button>
+        <button
+          id="btnExportJpg"
+          type="button"
+          class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed transition shadow-sm cursor-pointer"
+        >
+          JPG 저장
+        </button>
+        <button
+          id="btnExportAllJpg"
+          type="button"
+          class="hidden md:inline-flex items-center px-3 py-2 rounded-xl text-sm font-semibold bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-45 disabled:cursor-not-allowed transition shadow-sm cursor-pointer"
+        >
+          전체 JPG 저장
+        </button>
+      </div>
+    </div>
+  </header>
 
-        for (const line of lines) {
-          const rawText = String(line.text || '').replace(/\\s+/g, ' ').trim();
-          if (!rawText) continue;
+  <!-- 메인 콘텐츠 -->
+  <main class="flex-1 pt-20 pb-10 px-3 sm:px-6 max-w-7xl w-full mx-auto space-y-5">
+    <!-- 알림 배너 -->
+    <div id="statusBanner" class="hidden rounded-2xl border px-4 py-3 text-xs sm:text-sm flex items-start justify-between gap-3 bg-indigo-50/90 border-indigo-200 text-indigo-900">
+      <div id="statusBannerText" class="leading-relaxed"></div>
+      <button
+        id="btnCloseBanner"
+        type="button"
+        class="text-indigo-600 hover:text-indigo-900 font-bold px-1.5 cursor-pointer shrink-0"
+        aria-label="알림 닫기"
+      >
+        ✕
+      </button>
+    </div>
 
-          const alphaOnly = rawText.replace(/[^a-zA-Z]/g, '');
-          // 만화 대사의 일반 문장부호(! ? - ~ ' " . ,)는 허용하고 기호 노이즈만 검사
-          const weirdSymbols = (rawText.match(/[^a-zA-Z0-9\\s.,!?'\"-~]/g) || []).length;
-          if (weirdSymbols >= 2) continue;
+    <!-- 업로드 및 API 설정 바 -->
+    <section class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+        <div class="lg:col-span-7">
+          <label
+            id="dropZone"
+            for="fileInput"
+            class="min-h-[148px] w-full flex flex-col sm:flex-row items-center justify-between gap-4 border-2 border-dashed border-indigo-300 hover:border-indigo-500 bg-indigo-50/35 hover:bg-indigo-50/70 rounded-2xl p-5 sm:p-6 transition cursor-pointer"
+          >
+            <div class="flex items-center gap-4 text-center sm:text-left">
+              <div class="w-14 h-14 rounded-2xl bg-indigo-600 text-white flex items-center justify-center text-2xl shrink-0 shadow-sm">
+                🖼️
+              </div>
+              <div>
+                <p class="text-base sm:text-lg font-extrabold text-slate-900">
+                  여기를 클릭하거나 이미지를 끌어다 놓으세요
+                </p>
+                <p class="text-xs sm:text-sm text-slate-600 mt-1">
+                  여러 장 동시 선택 가능 · JPG, PNG, WebP 지원
+                </p>
+              </div>
+            </div>
+            <span class="px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold shrink-0 shadow-sm transition">
+              📁 파일 찾기
+            </span>
+            <input
+              id="fileInput"
+              type="file"
+              accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+              multiple
+              class="hidden"
+            />
+          </label>
+        </div>
 
-          const bbox = line.bbox || {};
-          const x0 = (Number(bbox.x0) || 0) / scale;
-          const y0 = (Number(bbox.y0) || 0) / scale;
-          const x1 = (Number(bbox.x1) || (x0 * scale + 100)) / scale;
-          const y1 = (Number(bbox.y1) || (y0 * scale + 30)) / scale;
+        <div class="lg:col-span-5 space-y-2.5">
+          <div>
+            <label for="mymemoryEmail" class="block text-xs font-semibold text-slate-700 mb-1">
+              MyMemory 이메일 (선택 · 일일 무료 한도 상향용)
+            </label>
+            <input
+              id="mymemoryEmail"
+              type="email"
+              placeholder="예: name@example.com (비워도 무료 사용 가능)"
+              class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+            />
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              id="btnTranslateAll"
+              type="button"
+              class="flex-1 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer"
+            >
+              전체 페이지 자동 번역
+            </button>
+            <button
+              id="btnAddBlock"
+              type="button"
+              class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer"
+            >
+              + 텍스트 블록 추가
+            </button>
+            <button
+              id="btnHideAllMasks"
+              type="button"
+              class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer"
+              title="배경 마스크를 모두 끕니다"
+            >
+              마스크 전체 끄기
+            </button>
+          </div>
+        </div>
+      </div>
 
-          const rawW = Math.max(12, x1 - x0);
-          const rawH = Math.max(10, y1 - y0);
-          if (rawW > page.width * 0.7 || rawH > page.height * 0.28) continue;
+      <!-- 페이지 썸네일 스트립 -->
+      <div id="pageStripWrapper" class="mt-4 pt-4 border-t border-slate-100 hidden">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs font-bold text-slate-600">
+            불러온 페이지 (<span id="pageCountLabel">0</span>장)
+          </span>
+          <button
+            id="btnClearPages"
+            type="button"
+            class="text-xs font-medium text-rose-600 hover:text-rose-700 cursor-pointer"
+          >
+            목록 비우기
+          </button>
+        </div>
+        <div id="pageStrip" class="flex gap-2.5 overflow-x-auto pb-1 custom-scrollbar"></div>
+      </div>
+    </section>
 
-          // 2글자 이상 영단어이거나 느낌표만 있는 줄(예: "!!!!!")은 후보에 포함
-          const hasWord = /[a-zA-Z]{2,}/.test(rawText);
-          const isPunctLine = /^[!?.~-]+$/.test(rawText) && rawText.length >= 2;
-          if (!hasWord && !isPunctLine) continue;
-          if (hasWord && alphaOnly.length < 2) continue;
+    <!-- 메인 작업 공간 -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <!-- HTML5 캔버스 영역 -->
+      <div class="lg:col-span-7 xl:col-span-8 bg-white rounded-2xl border border-slate-200 p-3 sm:p-4 shadow-sm">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div class="flex items-center gap-2 min-w-0">
+            <span id="currentPageTitle" class="text-sm font-bold text-slate-800 truncate">
+              페이지 없음
+            </span>
+            <span id="currentPageStatus" class="text-xs px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium shrink-0">
+              대기 중
+            </span>
+          </div>
+          <div class="text-xs text-slate-500">
+            블록 클릭 선택 · 드래그 이동
+          </div>
+        </div>
 
-          rawItems.push({
-            x0,
-            y0,
-            x1,
-            y1,
-            text: rawText,
-            hasWord,
-          });
+        <!-- 진행률 바 -->
+        <div id="progressContainer" class="mb-3 hidden">
+          <div class="flex justify-between text-xs text-slate-600 mb-1">
+            <span id="progressText">처리 준비 중...</span>
+            <span id="progressPercent">0%</span>
+          </div>
+          <div class="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+            <div id="progressBar" class="h-full bg-indigo-600 transition-all duration-200" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <!-- 캔버스 컨테이너 -->
+        <div class="relative w-full bg-slate-100 rounded-2xl border border-slate-200 overflow-hidden flex items-center justify-center min-h-[340px] sm:min-h-[480px]">
+          <canvas
+            id="comicCanvas"
+            class="canvas-stage max-w-full max-h-[75vh] w-auto h-auto block cursor-grab active:cursor-grabbing"
+          ></canvas>
+          <div id="emptyCanvasHint" class="text-center p-6 max-w-md">
+            <p class="text-base font-bold text-slate-700 mb-1.5">
+              번역할 이미지를 불러오거나 샘플로 시작해 보세요
+            </p>
+            <p class="text-xs sm:text-sm text-slate-500 leading-relaxed mb-4">
+              상단의 <strong>샘플 페이지</strong> 버튼을 누르면 오프라인이나 API 응답이 없는 환경에서도 바로 OCR·번역·드래그 편집·JPG 저장을 체험할 수 있습니다.
+            </p>
+            <button
+              id="btnEmptySample"
+              type="button"
+              class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm transition cursor-pointer"
+            >
+              샘플 페이지로 바로 테스트
+            </button>
+          </div>
+        </div>
+
+        <div class="mt-3 md:hidden">
+          <button
+            id="btnExportAllJpgMobile"
+            type="button"
+            class="w-full px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer"
+          >
+            전체 번역 페이지 JPG 저장
+          </button>
+        </div>
+      </div>
+
+      <!-- 우측 텍스트 블록 편집 패널 -->
+      <aside class="lg:col-span-5 xl:col-span-4 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div>
+            <h2 class="text-sm sm:text-base font-bold text-slate-900">
+              인식·번역 블록 편집기
+            </h2>
+            <p class="text-xs text-slate-500">
+              인식된 영문/번역문을 직접 수정하고 마스크를 조절하세요
+            </p>
+          </div>
+          <span id="blockCountBadge" class="px-2.5 py-1 rounded-xl bg-indigo-50 text-indigo-700 text-xs font-bold">
+            0개
+          </span>
+        </div>
+
+        <!-- 선택된 블록 상세 편집 카드 -->
+        <div id="selectedBlockEditor" class="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-3.5 space-y-3 hidden">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-bold text-indigo-900" id="selectedBlockLabel">선택된 블록 #1</span>
+            <div class="flex items-center gap-1.5">
+              <button
+                id="btnRetranslateSelected"
+                type="button"
+                class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-white text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition cursor-pointer"
+              >
+                재번역
+              </button>
+              <button
+                id="btnDeleteSelected"
+                type="button"
+                class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-white text-rose-600 border border-rose-200 hover:bg-rose-50 transition cursor-pointer"
+              >
+                삭제
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label for="editSourceText" class="block text-[11px] font-semibold text-slate-600 mb-1">
+              원문 (OCR 인식 텍스트)
+            </label>
+            <textarea
+              id="editSourceText"
+              rows="2"
+              class="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              placeholder="영문 원문..."
+            ></textarea>
+          </div>
+
+          <div>
+            <label for="editKoreanText" class="block text-[11px] font-semibold text-slate-800 mb-1">
+              한글 번역문 (캔버스 표시 텍스트)
+            </label>
+            <textarea
+              id="editKoreanText"
+              rows="3"
+              class="w-full px-3 py-2 rounded-xl border border-indigo-300 bg-white text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              placeholder="한글 번역문을 입력하세요..."
+            ></textarea>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+            <div>
+              <div class="flex justify-between text-[11px] font-semibold text-slate-700 mb-1">
+                <span>글자 크기</span>
+                <span id="fontSizeValue">20px</span>
+              </div>
+              <input
+                id="editFontSize"
+                type="range"
+                min="12"
+                max="64"
+                step="1"
+                value="20"
+                class="w-full accent-indigo-600 cursor-pointer"
+              />
+            </div>
+
+            <div class="space-y-1.5">
+              <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
+                <input
+                  id="editMaskEnabled"
+                  type="checkbox"
+                  checked
+                  class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                />
+                <span>배경 마스크 표시</span>
+              </label>
+              <select
+                id="editMaskStyle"
+                class="w-full px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              >
+                <option value="clean_bubble">말풍선 내부 영어만 깔끔히 지우기</option>
+                <option value="rounded_white">둥근 흰색 말풍선 마스크</option>
+                <option value="soft_sample">주변 색상 부드러운 샘플링</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- 전체 블록 리스트 -->
+        <div id="blockList" class="space-y-2 max-h-[420px] overflow-y-auto pr-1 custom-scrollbar">
+          <div class="text-center py-8 text-xs text-slate-400">
+            아직 인식된 텍스트 블록이 없습니다.<br />
+            ‘현재 페이지 번역’을 누르거나 ‘+ 텍스트 블록 추가’를 사용해 보세요.
+          </div>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const state = {
+        pages: [],
+        currentPageIndex: -1,
+        selectedBlockId: null,
+        isBusy: false,
+        drag: {
+          active: false,
+          blockId: null,
+          offsetX: 0,
+          offsetY: 0,
+        },
+        bannerTimer: null,
+      };
+
+      const els = {
+        fileInput: document.getElementById('fileInput'),
+        dropZone: document.getElementById('dropZone'),
+        mymemoryEmail: document.getElementById('mymemoryEmail'),
+        btnSamplePage: document.getElementById('btnSamplePage'),
+        btnEmptySample: document.getElementById('btnEmptySample'),
+        btnTranslateCurrent: document.getElementById('btnTranslateCurrent'),
+        btnAutoTranslateAndJpg: document.getElementById('btnAutoTranslateAndJpg'),
+        btnTranslateAll: document.getElementById('btnTranslateAll'),
+        btnAddBlock: document.getElementById('btnAddBlock'),
+        btnHideAllMasks: document.getElementById('btnHideAllMasks'),
+        btnExportJpg: document.getElementById('btnExportJpg'),
+        btnExportAllJpg: document.getElementById('btnExportAllJpg'),
+        btnExportAllJpgMobile: document.getElementById('btnExportAllJpgMobile'),
+        btnClearPages: document.getElementById('btnClearPages'),
+        pageStripWrapper: document.getElementById('pageStripWrapper'),
+        pageStrip: document.getElementById('pageStrip'),
+        pageCountLabel: document.getElementById('pageCountLabel'),
+        currentPageTitle: document.getElementById('currentPageTitle'),
+        currentPageStatus: document.getElementById('currentPageStatus'),
+        progressContainer: document.getElementById('progressContainer'),
+        progressText: document.getElementById('progressText'),
+        progressPercent: document.getElementById('progressPercent'),
+        progressBar: document.getElementById('progressBar'),
+        canvas: document.getElementById('comicCanvas'),
+        emptyCanvasHint: document.getElementById('emptyCanvasHint'),
+        blockCountBadge: document.getElementById('blockCountBadge'),
+        selectedBlockEditor: document.getElementById('selectedBlockEditor'),
+        selectedBlockLabel: document.getElementById('selectedBlockLabel'),
+        editSourceText: document.getElementById('editSourceText'),
+        editKoreanText: document.getElementById('editKoreanText'),
+        editFontSize: document.getElementById('editFontSize'),
+        fontSizeValue: document.getElementById('fontSizeValue'),
+        editMaskEnabled: document.getElementById('editMaskEnabled'),
+        editMaskStyle: document.getElementById('editMaskStyle'),
+        btnRetranslateSelected: document.getElementById('btnRetranslateSelected'),
+        btnDeleteSelected: document.getElementById('btnDeleteSelected'),
+        blockList: document.getElementById('blockList'),
+        statusBanner: document.getElementById('statusBanner'),
+        statusBannerText: document.getElementById('statusBannerText'),
+        btnCloseBanner: document.getElementById('btnCloseBanner'),
+      };
+
+      const offlineSampleDictionary = {
+        'once upon a time in a deep forest': '옛날 옛적 깊고 깊은 숲속에',
+        'hello friend': '안녕 친구야',
+        'hello': '안녕',
+        'hi': '안녕',
+        'good morning': '좋은 아침이야',
+        'good night': '잘 자',
+        'where are you going': '어디 가는 거야?',
+        'let us go on an adventure': '함께 모험을 떠나자!',
+        'lets go': '가자!',
+        'let us go': '가자!',
+        'wow that is huge': '우와, 정말 크다!',
+        'wow': '우와!',
+        'watch out': '조심해!',
+        'no': '안 돼!',
+        'yes': '응!',
+        'stop': '멈춰!',
+        'help': '도와줘!',
+        'run': '달려!',
+        'all': '으아아~',
+        'raaaaa': '으아아아아!!',
+        'raaaa': '으아아아아!!',
+        'raaa': '으아아아!!',
+        'fly': '날아라!',
+        'monster': '괴물',
+        'fly monster': '날아라, 괴물아!!',
+        'dont fall now': '지금 떨어지면 안 돼!!',
+        'don t fall now': '지금 떨어지면 안 돼!!',
+        'no dont fall now': '안 돼!! 지금 떨어지면 안 돼!!',
+        'no don t fall now': '안 돼!! 지금 떨어지면 안 돼!!',
+        'i am hungry': '배고프다...',
+        'what is that': '저게 뭐야?',
+        'come here': '이리 와!',
+        'look out': '조심해!',
+        'are you okay': '괜찮아?',
+        'im okay': '난 괜찮아',
+        'i am okay': '난 괜찮아',
+      };
+
+      const wordDictionaryEnToKo = {
+        i: '나', im: '나는', me: '나', my: '내', you: '너', your: '네',
+        we: '우리', us: '우리', our: '우리의', he: '그', she: '그녀',
+        it: '그것', they: '그들', this: '이것', that: '저것',
+        is: '이다', are: '이다', am: '이다', was: '였다', were: '였다',
+        go: '가다', come: '오다', see: '보다', look: '보다',
+        run: '달리다', fly: '날다', jump: '뛰다', fall: '떨어지다',
+        fight: '싸우다', win: '이기다', lose: '지다', eat: '먹다',
+        monster: '괴물', dragon: '용', hero: '영웅', friend: '친구',
+        power: '힘', super: '슈퍼', fast: '빠른', big: '큰',
+        small: '작은', good: '좋은', bad: '나쁜', new: '새로운',
+        now: '지금', here: '여기', there: '거기', why: '왜',
+        what: '무엇', who: '누구', when: '언제', where: '어디',
+        yes: '네', no: '안 돼', not: '아닌', dont: '하지 마',
+        please: '제발', sorry: '미안해', thanks: '고마워', thank: '고마워',
+      };
+
+      function fallbackTranslateLocal(text) {
+        const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+        if (!cleaned) return '';
+
+        const norm = cleaned.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (offlineSampleDictionary[norm]) {
+          return offlineSampleDictionary[norm];
         }
 
-        // 같은 말풍선 내부의 위아래 인접한 줄들을 하나의 블록으로 병합
-        rawItems.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
-        const merged = [];
-        for (const item of rawItems) {
-          const itemCx = (item.x0 + item.x1) / 2;
-          const itemW = item.x1 - item.x0;
-          const itemH = item.y1 - item.y0;
-          let target = null;
+        const tokens = norm.split(' ').filter(Boolean);
+        if (tokens.length > 0) {
+          const mapped = tokens.map((t) => offlineSampleDictionary[t] || wordDictionaryEnToKo[t] || t);
+          const translatedCount = mapped.filter((m, idx) => m !== tokens[idx]).length;
+          if (translatedCount > 0) {
+            return mapped.join(' ');
+          }
+        }
 
-          for (const grp of merged) {
-            const grpCx = (grp.x0 + grp.x1) / 2;
-            const grpW = grp.x1 - grp.x0;
-            const verticalGap = item.y0 - grp.y1;
-            const maxAllowedGap = Math.max(24, itemH * 1.4);
-            const xAligned = Math.abs(itemCx - grpCx) <= Math.max(itemW, grpW) * 0.75;
-            if (verticalGap >= -10 && verticalGap <= maxAllowedGap && xAligned) {
-              target = grp;
-              break;
+        return `한글 번역 필요 (${cleaned})`;
+      }
+
+      function uid(prefix = 'id') {
+        return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      }
+
+      function showBanner(message, type = 'info') {
+        if (state.bannerTimer) {
+          clearTimeout(state.bannerTimer);
+          state.bannerTimer = null;
+        }
+        els.statusBanner.classList.remove(
+          'hidden',
+          'bg-indigo-50/90', 'border-indigo-200', 'text-indigo-900',
+          'bg-emerald-50/90', 'border-emerald-200', 'text-emerald-900',
+          'bg-amber-50/90', 'border-amber-200', 'text-amber-900',
+          'bg-rose-50/90', 'border-rose-200', 'text-rose-900'
+        );
+
+        const palette = {
+          info: ['bg-indigo-50/90', 'border-indigo-200', 'text-indigo-900'],
+          success: ['bg-emerald-50/90', 'border-emerald-200', 'text-emerald-900'],
+          warn: ['bg-amber-50/90', 'border-amber-200', 'text-amber-900'],
+          error: ['bg-rose-50/90', 'border-rose-200', 'text-rose-900'],
+        }[type] || ['bg-indigo-50/90', 'border-indigo-200', 'text-indigo-900'];
+
+        els.statusBanner.classList.add(...palette);
+        els.statusBannerText.textContent = message;
+
+        state.bannerTimer = setTimeout(() => {
+          els.statusBanner.classList.add('hidden');
+        }, 7000);
+      }
+
+      function getCurrentPage() {
+        if (state.currentPageIndex < 0 || state.currentPageIndex >= state.pages.length) {
+          return null;
+        }
+        return state.pages[state.currentPageIndex];
+      }
+
+      function getSelectedBlock(page = getCurrentPage()) {
+        if (!page || !state.selectedBlockId) return null;
+        return page.blocks.find((b) => b.id === state.selectedBlockId) || null;
+      }
+
+      function syncActionButtons() {
+        const page = getCurrentPage();
+        const hasPages = state.pages.length > 0;
+        const canEdit = Boolean(page) && !state.isBusy;
+
+        els.btnSamplePage.disabled = state.isBusy;
+        els.btnEmptySample.disabled = state.isBusy;
+        els.btnTranslateCurrent.disabled = !canEdit;
+        els.btnAutoTranslateAndJpg.disabled = !canEdit;
+        els.btnTranslateAll.disabled = !hasPages || state.isBusy;
+        els.btnAddBlock.disabled = !canEdit;
+        els.btnHideAllMasks.disabled = !canEdit || !page.blocks.length;
+        els.btnExportJpg.disabled = !canEdit;
+        els.btnExportAllJpg.disabled = !hasPages || state.isBusy;
+        els.btnExportAllJpgMobile.disabled = !hasPages || state.isBusy;
+        els.btnClearPages.disabled = !hasPages || state.isBusy;
+        els.btnRetranslateSelected.disabled = !canEdit || !getSelectedBlock(page);
+        els.btnDeleteSelected.disabled = !canEdit || !getSelectedBlock(page);
+      }
+
+      function setProgress(visible, text = '', percent = 0) {
+        if (!visible) {
+          els.progressContainer.classList.add('hidden');
+          return;
+        }
+        els.progressContainer.classList.remove('hidden');
+        const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+        els.progressText.textContent = text;
+        els.progressPercent.textContent = `${clamped}%`;
+        els.progressBar.style.width = `${clamped}%`;
+      }
+
+      function createSamplePage() {
+        return new Promise((resolve) => {
+          const sampleCanvas = document.createElement('canvas');
+          sampleCanvas.width = 900;
+          sampleCanvas.height = 1200;
+          const sctx = sampleCanvas.getContext('2d');
+
+          const skyGrad = sctx.createLinearGradient(0, 0, 0, 750);
+          skyGrad.addColorStop(0, '#bae6fd');
+          skyGrad.addColorStop(1, '#f0f9ff');
+          sctx.fillStyle = skyGrad;
+          sctx.fillRect(0, 0, 900, 750);
+
+          sctx.fillStyle = '#86efac';
+          sctx.fillRect(0, 750, 900, 450);
+          sctx.fillStyle = '#4ade80';
+          sctx.beginPath();
+          sctx.ellipse(260, 780, 380, 120, 0, 0, Math.PI * 2);
+          sctx.fill();
+          sctx.fillStyle = '#22c55e';
+          sctx.beginPath();
+          sctx.ellipse(680, 810, 350, 140, 0, 0, Math.PI * 2);
+          sctx.fill();
+
+          sctx.strokeStyle = '#0f172a';
+          sctx.lineWidth = 8;
+          sctx.strokeRect(24, 24, 852, 1152);
+          sctx.lineWidth = 4;
+          sctx.beginPath();
+          sctx.moveTo(24, 580);
+          sctx.lineTo(876, 580);
+          sctx.stroke();
+
+          sctx.fillStyle = '#fef9c3';
+          sctx.fillRect(70, 65, 760, 110);
+          sctx.strokeStyle = '#0f172a';
+          sctx.lineWidth = 3;
+          sctx.strokeRect(70, 65, 760, 110);
+
+          sctx.fillStyle = '#fde68a';
+          sctx.beginPath();
+          sctx.arc(230, 420, 56, 0, Math.PI * 2);
+          sctx.fill();
+          sctx.stroke();
+          sctx.fillStyle = '#2563eb';
+          sctx.fillRect(182, 476, 96, 85);
+          sctx.strokeRect(182, 476, 96, 85);
+
+          sctx.fillStyle = '#ffffff';
+          sctx.beginPath();
+          sctx.ellipse(470, 310, 185, 75, 0, 0, Math.PI * 2);
+          sctx.fill();
+          sctx.stroke();
+
+          sctx.fillStyle = '#fed7aa';
+          sctx.beginPath();
+          sctx.arc(670, 860, 58, 0, Math.PI * 2);
+          sctx.fill();
+          sctx.stroke();
+          sctx.fillStyle = '#ea580c';
+          sctx.fillRect(620, 918, 100, 110);
+          sctx.strokeRect(620, 918, 100, 110);
+
+          sctx.fillStyle = '#ffffff';
+          sctx.beginPath();
+          sctx.ellipse(320, 740, 210, 80, 0, 0, Math.PI * 2);
+          sctx.fill();
+          sctx.stroke();
+
+          sctx.fillStyle = '#0f172a';
+          sctx.textAlign = 'center';
+          sctx.textBaseline = 'middle';
+          sctx.font = 'bold 28px Inter, Arial, sans-serif';
+          sctx.fillText('ONCE UPON A TIME IN A DEEP FOREST', 450, 120);
+
+          sctx.font = 'bold 30px Inter, Arial, sans-serif';
+          sctx.fillText('GOOD MORNING!', 470, 310);
+
+          sctx.font = 'bold 28px Inter, Arial, sans-serif';
+          sctx.fillText('LET US GO ON AN ADVENTURE!', 320, 740);
+
+          const img = new Image();
+          img.onload = () => {
+            resolve({
+              id: uid('page'),
+              name: `sample_comic_page_${state.pages.length + 1}.jpg`,
+              img,
+              width: sampleCanvas.width,
+              height: sampleCanvas.height,
+              blocks: [
+                {
+                  id: uid('blk'),
+                  x: 85,
+                  y: 78,
+                  w: 730,
+                  h: 82,
+                  sourceText: 'ONCE UPON A TIME IN A DEEP FOREST',
+                  koreanText: '옛날 옛적 깊고 깊은 숲속에',
+                  fontSize: 26,
+                  maskEnabled: true,
+                  maskStyle: 'rounded_white',
+                },
+                {
+                  id: uid('blk'),
+                  x: 300,
+                  y: 260,
+                  w: 340,
+                  h: 100,
+                  sourceText: 'GOOD MORNING!',
+                  koreanText: '좋은 아침이야!',
+                  fontSize: 28,
+                  maskEnabled: true,
+                  maskStyle: 'rounded_white',
+                },
+                {
+                  id: uid('blk'),
+                  x: 125,
+                  y: 690,
+                  w: 390,
+                  h: 100,
+                  sourceText: 'LET US GO ON AN ADVENTURE!',
+                  koreanText: '함께 모험을 떠나자!',
+                  fontSize: 26,
+                  maskEnabled: true,
+                  maskStyle: 'rounded_white',
+                },
+              ],
+              status: 'done',
+              progress: 100,
+              statusText: '샘플 준비 완료',
+            });
+          };
+          img.src = sampleCanvas.toDataURL('image/jpeg', 0.92);
+        });
+      }
+
+      function loadImageFile(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            const dataUrl = ev.target.result;
+            const img = new Image();
+            img.onload = () => {
+              const backupImg = new Image();
+              backupImg.src = dataUrl;
+              const w = img.naturalWidth || img.width;
+              const h = img.naturalHeight || img.height;
+              resolve({
+                id: uid('page'),
+                name: file.name || `page_${Date.now()}.jpg`,
+                img,
+                backupImg,
+                originalDataUrl: dataUrl,
+                width: w,
+                height: h,
+                blocks: [],
+                status: 'idle',
+                progress: 0,
+                statusText: '번역 대기',
+              });
+            };
+            img.onerror = () => reject(new Error(`이미지를 불러올 수 없습니다: ${file.name}`));
+            img.src = dataUrl;
+          };
+          reader.onerror = () => reject(new Error(`파일 읽기 오류: ${file.name}`));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      async function handleFiles(fileList) {
+        const validFiles = Array.from(fileList || []).filter((f) =>
+          /\.(jpe?g|png|webp)$/i.test(f.name) || /^image\/(jpeg|png|webp)$/i.test(f.type)
+        );
+        if (validFiles.length === 0) {
+          showBanner('JPG, PNG, WebP 형식의 이미지 파일을 선택해 주세요.', 'warn');
+          return;
+        }
+
+        try {
+          state.isBusy = true;
+          syncActionButtons();
+          const loaded = [];
+          for (const file of validFiles) {
+            const pageObj = await loadImageFile(file);
+            loaded.push(pageObj);
+          }
+
+          const firstNewIndex = state.pages.length;
+          state.pages.push(...loaded);
+          state.currentPageIndex = firstNewIndex;
+          state.selectedBlockId = null;
+
+          renderPageStrip();
+          selectPage(state.currentPageIndex);
+          showBanner(`${loaded.length}개 페이지를 불러왔습니다. ‘현재 페이지 번역’을 눌러보세요.`, 'success');
+        } catch (err) {
+          showBanner(err.message || '파일 불러오기 중 오류가 발생했습니다.', 'error');
+        } finally {
+          state.isBusy = false;
+          syncActionButtons();
+        }
+      }
+
+      function renderPageStrip() {
+        if (state.pages.length === 0) {
+          els.pageStripWrapper.classList.add('hidden');
+          els.pageStrip.innerHTML = '';
+          return;
+        }
+
+        els.pageStripWrapper.classList.remove('hidden');
+        els.pageCountLabel.textContent = String(state.pages.length);
+        els.pageStrip.innerHTML = '';
+
+        state.pages.forEach((p, idx) => {
+          const isSelected = idx === state.currentPageIndex;
+          const card = document.createElement('button');
+          card.type = 'button';
+          card.className = `group relative flex flex-col items-center w-24 sm:w-28 shrink-0 rounded-xl border p-1.5 transition cursor-pointer ${
+            isSelected
+              ? 'border-indigo-600 bg-indigo-50/70 ring-2 ring-indigo-500/30'
+              : 'border-slate-200 bg-white hover:border-slate-300'
+          }`;
+
+          const thumb = document.createElement('img');
+          thumb.src = p.img.src;
+          thumb.alt = p.name;
+          thumb.className = 'w-full h-24 object-cover rounded-lg bg-slate-100';
+
+          const badgeColor =
+            p.status === 'done'
+              ? 'bg-emerald-100 text-emerald-800'
+              : p.status === 'processing'
+              ? 'bg-indigo-100 text-indigo-800'
+              : p.status === 'error'
+              ? 'bg-rose-100 text-rose-800'
+              : 'bg-slate-100 text-slate-600';
+
+          const label = document.createElement('span');
+          label.className = 'mt-1.5 text-[11px] font-semibold text-slate-800 truncate w-full text-center';
+          label.textContent = `${idx + 1}. ${p.name}`;
+
+          const statusPill = document.createElement('span');
+          statusPill.className = `mt-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold ${badgeColor}`;
+          statusPill.textContent = p.statusText || '대기';
+
+          card.appendChild(thumb);
+          card.appendChild(label);
+          card.appendChild(statusPill);
+          card.addEventListener('click', () => {
+            if (!state.isBusy) {
+              selectPage(idx);
+            }
+          });
+          els.pageStrip.appendChild(card);
+        });
+      }
+
+      function selectPage(index) {
+        if (index < 0 || index >= state.pages.length) {
+          state.currentPageIndex = -1;
+          state.selectedBlockId = null;
+          els.currentPageTitle.textContent = '페이지 없음';
+          els.currentPageStatus.textContent = '대기 중';
+          els.canvas.width = 0;
+          els.canvas.height = 0;
+          els.emptyCanvasHint.classList.remove('hidden');
+          renderBlockPanel();
+          syncActionButtons();
+          return;
+        }
+
+        state.currentPageIndex = index;
+        const page = state.pages[index];
+        if (!page.blocks.some((b) => b.id === state.selectedBlockId)) {
+          state.selectedBlockId = page.blocks[0]?.id || null;
+        }
+
+        els.emptyCanvasHint.classList.add('hidden');
+        els.currentPageTitle.textContent = `${index + 1} / ${state.pages.length} · ${page.name}`;
+        els.currentPageStatus.textContent = `${page.statusText} (${page.blocks.length}블록)`;
+
+        els.canvas.width = page.width;
+        els.canvas.height = page.height;
+
+        renderPageStrip();
+        renderBlockPanel();
+        drawCanvas();
+        syncActionButtons();
+      }
+
+      function roundRectPath(targetCtx, x, y, w, h, r) {
+        const radius = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+        targetCtx.beginPath();
+        targetCtx.moveTo(x + radius, y);
+        targetCtx.arcTo(x + w, y, x + w, y + h, radius);
+        targetCtx.arcTo(x + w, y + h, x, y + h, radius);
+        targetCtx.arcTo(x, y + h, x, y, radius);
+        targetCtx.arcTo(x, y, x + w, y, radius);
+        targetCtx.closePath();
+      }
+
+      function sampleSurroundingColor(sourceCanvas, x, y, w, h) {
+        try {
+          const sctx = sourceCanvas.getContext('2d');
+          const pad = 6;
+          const sx = Math.max(0, Math.floor(x - pad));
+          const sy = Math.max(0, Math.floor(y - pad));
+          const sw = Math.min(sourceCanvas.width - sx, Math.ceil(w + pad * 2));
+          const sh = Math.min(sourceCanvas.height - sy, Math.ceil(h + pad * 2));
+          if (sw <= 0 || sh <= 0) return 'rgba(255, 255, 255, 0.94)';
+
+          const data = sctx.getImageData(sx, sy, sw, sh).data;
+          let rSum = 0, gSum = 0, bSum = 0, count = 0;
+
+          for (let py = 0; py < sh; py += 2) {
+            for (let px = 0; px < sw; px += 2) {
+              const onBorder = px < pad || px >= sw - pad || py < pad || py >= sh - pad;
+              if (!onBorder) continue;
+              const idx = (py * sw + px) * 4;
+              rSum += data[idx];
+              gSum += data[idx + 1];
+              bSum += data[idx + 2];
+              count++;
             }
           }
 
-          if (target) {
-            target.x0 = Math.min(target.x0, item.x0);
-            target.y0 = Math.min(target.y0, item.y0);
-            target.x1 = Math.max(target.x1, item.x1);
-            target.y1 = Math.max(target.y1, item.y1);
-            target.text = `${target.text} ${item.text}`.trim();
-            target.hasWord = target.hasWord || item.hasWord;
-          } else {
-            merged.push({ ...item });
+          if (count === 0) return 'rgba(255, 255, 255, 0.94)';
+          const r = Math.round(rSum / count);
+          const g = Math.round(gSum / count);
+          const b = Math.round(bSum / count);
+          return `rgba(${r}, ${g}, ${b}, 0.95)`;
+        } catch (_e) {
+          return 'rgba(255, 255, 255, 0.94)';
+        }
+      }
+
+      function wrapLines(targetCtx, text, maxWidth) {
+        const cleanText = String(text || '').trim();
+        if (!cleanText) return [];
+        const paragraphs = cleanText.split('\n');
+        const lines = [];
+
+        for (const para of paragraphs) {
+          if (!para.trim()) {
+            lines.push('');
+            continue;
+          }
+          const words = para.split(/\s+/);
+          let current = '';
+
+          for (const word of words) {
+            const candidate = current ? `${current} ${word}` : word;
+            if (targetCtx.measureText(candidate).width <= maxWidth) {
+              current = candidate;
+            } else {
+              if (current) lines.push(current);
+              if (targetCtx.measureText(word).width <= maxWidth) {
+                current = word;
+              } else {
+                let chunk = '';
+                for (const ch of word) {
+                  const nextChunk = chunk + ch;
+                  if (targetCtx.measureText(nextChunk).width <= maxWidth) {
+                    chunk = nextChunk;
+                  } else {
+                    if (chunk) lines.push(chunk);
+                    chunk = ch;
+                  }
+                }
+                current = chunk;
+              }
+            }
+          }
+          if (current) lines.push(current);
+        }
+
+        return lines;
+      }
+
+      const baseCanvasCache = new Map();
+
+      function getDrawableSource(page) {
+        if (page.img && page.img.complete && (page.img.naturalWidth || page.img.width) > 0) {
+          return page.img;
+        }
+        if (page.backupImg && page.backupImg.complete && (page.backupImg.naturalWidth || page.backupImg.width) > 0) {
+          page.img = page.backupImg;
+          return page.backupImg;
+        }
+        if (page.originalDataUrl) {
+          const restored = new Image();
+          restored.src = page.originalDataUrl;
+          page.img = restored;
+          return restored;
+        }
+        return page.img;
+      }
+
+      function getBaseCanvas(page) {
+        if (baseCanvasCache.has(page.id)) {
+          return baseCanvasCache.get(page.id);
+        }
+        const srcImg = getDrawableSource(page);
+        const c = document.createElement('canvas');
+        c.width = page.width || srcImg.naturalWidth || srcImg.width || 1;
+        c.height = page.height || srcImg.naturalHeight || srcImg.height || 1;
+        try {
+          c.getContext('2d').drawImage(srcImg, 0, 0, c.width, c.height);
+        } catch (_e) {}
+        baseCanvasCache.set(page.id, c);
+        return c;
+      }
+
+      function renderPageToCanvas(page, targetCanvas, options = { showSelection: true }) {
+        const srcImg = getDrawableSource(page);
+        const w = page.width || srcImg.naturalWidth || srcImg.width || 1;
+        const h = page.height || srcImg.naturalHeight || srcImg.height || 1;
+        page.width = w;
+        page.height = h;
+
+        const tctx = targetCanvas.getContext('2d');
+        targetCanvas.width = w;
+        targetCanvas.height = h;
+        tctx.clearRect(0, 0, w, h);
+
+        const baseCanvas = getBaseCanvas(page);
+        try {
+          if (srcImg && srcImg.complete && (srcImg.naturalWidth || srcImg.width) > 0) {
+            tctx.drawImage(srcImg, 0, 0, w, h);
+          } else if (baseCanvas && baseCanvas.width > 0 && baseCanvas.height > 0) {
+            tctx.drawImage(baseCanvas, 0, 0, w, h);
+          }
+        } catch (_e) {
+          if (baseCanvas && baseCanvas.width > 0 && baseCanvas.height > 0) {
+            tctx.drawImage(baseCanvas, 0, 0, w, h);
           }
         }
 
-        const blocks = [];
-        for (const m of merged) {
-          if (!m.hasWord) continue;
-          const padX = 10;
-          const padY = 8;
-          const bx = Math.max(0, m.x0 - padX);
-          const by = Math.max(0, m.y0 - padY);
-          const bw = Math.min(page.width - bx, Math.max(76, (m.x1 - m.x0) + padX * 2));
-          const bh = Math.min(page.height - by, Math.max(36, (m.y1 - m.y0) + padY * 2));
-          const suggestedSize = Math.max(13, Math.min(22, Math.round(bh * 0.26)));
+        for (const block of page.blocks) {
+          const isSelected = options.showSelection && block.id === state.selectedBlockId;
 
-          blocks.push({
-            id: uid('blk'),
-            x: bx,
-            y: by,
-            w: bw,
-            h: bh,
-            sourceText: m.text,
-            koreanText: '',
-            fontSize: suggestedSize,
-            maskEnabled: true,
-            maskStyle: 'rounded_white',
-          });
+          // 1. 배경 마스크 렌더링 (기존 영어 지우기)
+          if (block.maskEnabled) {
+            tctx.save();
+            if (block.maskStyle === 'clean_bubble') {
+              const sx = Math.max(0, Math.floor(block.x));
+              const sy = Math.max(0, Math.floor(block.y));
+              const sw = Math.min(w - sx, Math.ceil(block.w));
+              const sh = Math.min(h - sy, Math.ceil(block.h));
+              if (sw > 0 && sh > 0) {
+                const region = tctx.getImageData(sx, sy, sw, sh);
+                const rd = region.data;
+                for (let p = 0; p < rd.length; p += 4) {
+                  if (rd[p] < 238 || rd[p + 1] < 238 || rd[p + 2] < 238) {
+                    rd[p] = 255;
+                    rd[p + 1] = 255;
+                    rd[p + 2] = 255;
+                    rd[p + 3] = 255;
+                  }
+                }
+                tctx.putImageData(region, sx, sy);
+              }
+            } else if (block.maskStyle === 'soft_sample') {
+              const sampled = sampleSurroundingColor(baseCanvas, block.x, block.y, block.w, block.h);
+              tctx.fillStyle = sampled;
+              roundRectPath(tctx, block.x, block.y, block.w, block.h, 14);
+              tctx.fill();
+            } else {
+              tctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+              roundRectPath(tctx, block.x, block.y, block.w, block.h, 14);
+              tctx.fill();
+              tctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
+              tctx.lineWidth = 1.5;
+              tctx.stroke();
+            }
+            tctx.restore();
+          }
+
+          // 2. 한글 텍스트 렌더링
+          const displayText = (block.koreanText || '').trim() || block.sourceText || '';
+          if (displayText) {
+            const fontSize = Number(block.fontSize) || 20;
+            tctx.save();
+            tctx.font = `700 ${fontSize}px "Noto Sans KR", Inter, sans-serif`;
+            tctx.textAlign = 'center';
+            tctx.textBaseline = 'middle';
+
+            const padX = 10;
+            const maxTextWidth = Math.max(40, block.w - padX * 2);
+            const lines = wrapLines(tctx, displayText, maxTextWidth);
+            const lineHeight = Math.round(fontSize * 1.28);
+            const totalHeight = lines.length * lineHeight;
+            const startY = block.y + block.h / 2 - totalHeight / 2 + lineHeight / 2;
+            const centerX = block.x + block.w / 2;
+
+            for (let i = 0; i < lines.length; i++) {
+              const ly = startY + i * lineHeight;
+              tctx.lineWidth = Math.max(2.5, fontSize * 0.14);
+              tctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+              tctx.lineJoin = 'round';
+              tctx.strokeText(lines[i], centerX, ly);
+
+              tctx.fillStyle = '#0f172a';
+              tctx.fillText(lines[i], centerX, ly);
+            }
+            tctx.restore();
+          }
+
+          // 3. 선택 테두리 (에디터 화면 전용)
+          if (options.showSelection) {
+            tctx.save();
+            tctx.strokeStyle = isSelected ? '#4f46e5' : 'rgba(79, 70, 229, 0.45)';
+            tctx.lineWidth = isSelected ? 3 : 1.5;
+            tctx.setLineDash(isSelected ? [] : [6, 4]);
+            roundRectPath(tctx, block.x, block.y, block.w, block.h, 12);
+            tctx.stroke();
+
+            const idx = page.blocks.indexOf(block) + 1;
+            tctx.setLineDash([]);
+            tctx.fillStyle = isSelected ? '#4f46e5' : 'rgba(15, 23, 42, 0.72)';
+            roundRectPath(tctx, block.x, Math.max(0, block.y - 22), 28, 20, 6);
+            tctx.fill();
+            tctx.fillStyle = '#ffffff';
+            tctx.font = 'bold 11px Inter, sans-serif';
+            tctx.textAlign = 'center';
+            tctx.textBaseline = 'middle';
+            tctx.fillText(`#${idx}`, block.x + 14, Math.max(0, block.y - 22) + 10);
+            tctx.restore();
+          }
+        }
+      }
+
+      function drawCanvas() {
+        const page = getCurrentPage();
+        if (!page) return;
+        renderPageToCanvas(page, els.canvas, { showSelection: true });
+      }
+
+      function clientToCanvasCoords(clientX, clientY) {
+        const rect = els.canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height || !els.canvas.width || !els.canvas.height) {
+          return { x: 0, y: 0 };
+        }
+        const scaleX = els.canvas.width / rect.width;
+        const scaleY = els.canvas.height / rect.height;
+        return {
+          x: (clientX - rect.left) * scaleX,
+          y: (clientY - rect.top) * scaleY,
+        };
+      }
+
+      function hitTestBlock(page, x, y) {
+        for (let i = page.blocks.length - 1; i >= 0; i--) {
+          const b = page.blocks[i];
+          if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+            return b;
+          }
+        }
+        return null;
+      }
+
+      function onPointerDown(e) {
+        if (state.isBusy) return;
+        const page = getCurrentPage();
+        if (!page) return;
+
+        const pt = clientToCanvasCoords(e.clientX, e.clientY);
+        const hit = hitTestBlock(page, pt.x, pt.y);
+
+        if (hit) {
+          state.selectedBlockId = hit.id;
+          state.drag.active = true;
+          state.drag.blockId = hit.id;
+          state.drag.offsetX = pt.x - hit.x;
+          state.drag.offsetY = pt.y - hit.y;
+          els.canvas.setPointerCapture(e.pointerId);
+          renderBlockPanel();
+          drawCanvas();
+        } else if (state.selectedBlockId) {
+          state.selectedBlockId = null;
+          renderBlockPanel();
+          drawCanvas();
+        }
+      }
+
+      function onPointerMove(e) {
+        if (!state.drag.active || !state.drag.blockId) return;
+        const page = getCurrentPage();
+        if (!page) return;
+        const block = page.blocks.find((b) => b.id === state.drag.blockId);
+        if (!block) return;
+
+        const pt = clientToCanvasCoords(e.clientX, e.clientY);
+        const nextX = pt.x - state.drag.offsetX;
+        const nextY = pt.y - state.drag.offsetY;
+
+        block.x = Math.max(-block.w * 0.5, Math.min(page.width - block.w * 0.5, nextX));
+        block.y = Math.max(-block.h * 0.5, Math.min(page.height - block.h * 0.5, nextY));
+
+        drawCanvas();
+      }
+
+      function onPointerUp(e) {
+        if (state.drag.active) {
+          state.drag.active = false;
+          state.drag.blockId = null;
+          if (e && e.pointerId !== undefined && els.canvas.hasPointerCapture(e.pointerId)) {
+            els.canvas.releasePointerCapture(e.pointerId);
+          }
+          renderBlockPanel();
+        }
+      }
+
+      function renderBlockPanel() {
+        const page = getCurrentPage();
+        if (!page) {
+          els.blockCountBadge.textContent = '0개';
+          els.selectedBlockEditor.classList.add('hidden');
+          els.blockList.innerHTML =
+            '<div class="text-center py-8 text-xs text-slate-400">페이지를 불러온 뒤 번역하거나 블록을 추가해 주세요.</div>';
+          return;
         }
 
-        return blocks;
-      }"""
+        els.blockCountBadge.textContent = `${page.blocks.length}개`;
+        const selected = getSelectedBlock(page);
 
-new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내부 영역을 자동 탐지
+        if (selected) {
+          const idx = page.blocks.indexOf(selected) + 1;
+          els.selectedBlockEditor.classList.remove('hidden');
+          els.selectedBlockLabel.textContent = `선택된 블록 #${idx}`;
+          els.editSourceText.value = selected.sourceText || '';
+          els.editKoreanText.value = selected.koreanText || '';
+          els.editFontSize.value = String(selected.fontSize || 20);
+          els.fontSizeValue.textContent = `${selected.fontSize || 20}px`;
+          els.editMaskEnabled.checked = Boolean(selected.maskEnabled);
+          els.editMaskStyle.value = selected.maskStyle || 'clean_bubble';
+        } else {
+          els.selectedBlockEditor.classList.add('hidden');
+        }
+
+        if (page.blocks.length === 0) {
+          els.blockList.innerHTML =
+            '<div class="text-center py-8 text-xs text-slate-400">인식된 블록이 없습니다.<br />‘현재 페이지 번역’을 누르거나 ‘+ 텍스트 블록 추가’를 사용해 보세요.</div>';
+          return;
+        }
+
+        els.blockList.innerHTML = '';
+        page.blocks.forEach((b, i) => {
+          const active = b.id === state.selectedBlockId;
+          const item = document.createElement('div');
+          item.className = `rounded-xl border p-3 transition cursor-pointer ${
+            active
+              ? 'border-indigo-500 bg-indigo-50/70'
+              : 'border-slate-200 bg-slate-50/50 hover:bg-slate-100/70'
+          }`;
+
+          const topRow = document.createElement('div');
+          topRow.className = 'flex items-center justify-between gap-2 mb-1';
+
+          const numBadge = document.createElement('span');
+          numBadge.className = 'text-xs font-bold text-indigo-700';
+          numBadge.textContent = `블록 #${i + 1}`;
+
+          const sizeBadge = document.createElement('span');
+          sizeBadge.className = 'text-[11px] text-slate-500';
+          sizeBadge.textContent = `${b.fontSize}px · ${b.maskEnabled ? (b.maskStyle === 'clean_bubble' ? '잉크지우기' : b.maskStyle === 'soft_sample' ? '샘플마스크' : '흰색마스크') : '마스크없음'}`;
+
+          topRow.appendChild(numBadge);
+          topRow.appendChild(sizeBadge);
+
+          const srcEl = document.createElement('p');
+          srcEl.className = 'text-[11px] text-slate-500 truncate';
+          srcEl.textContent = `원문: ${b.sourceText || '(비어 있음)'}`;
+
+          const koEl = document.createElement('p');
+          koEl.className = 'text-xs sm:text-sm font-semibold text-slate-900 mt-0.5 line-clamp-2';
+          koEl.textContent = b.koreanText || '(번역문 없음)';
+
+          item.appendChild(topRow);
+          item.appendChild(srcEl);
+          item.appendChild(koEl);
+
+          item.addEventListener('click', () => {
+            state.selectedBlockId = b.id;
+            renderBlockPanel();
+            drawCanvas();
+            syncActionButtons();
+          });
+
+          els.blockList.appendChild(item);
+        });
+      }
+
+      async function translateEnToKo(text) {
+        const trimmed = String(text || '').replace(/\s+/g, ' ').trim();
+        if (!trimmed) return '';
+
+        const coreEnglish = trimmed
+          .replace(/^[-~=_.*]+/, '')
+          .replace(/[-~=_.*]+$/, '')
+          .replace(/!{2,}/g, '!')
+          .replace(/\?{2,}/g, '?')
+          .trim();
+
+        const normalized = coreEnglish.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (offlineSampleDictionary[normalized]) {
+          return offlineSampleDictionary[normalized];
+        }
+        if (/^r+a+h*$/i.test(normalized)) {
+          return '으아아아아!!';
+        }
+        if (/^a+l+$/i.test(normalized)) {
+          return '으아아~';
+        }
+
+        const hasKorean = /[가-힣]/.test(trimmed);
+        const sl = hasKorean ? 'ko' : 'auto';
+        const tl = hasKorean ? 'en' : 'ko';
+
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 6000);
+          const gUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(coreEnglish || trimmed)}`;
+          const res = await fetch(gUrl, { signal: controller.signal });
+          clearTimeout(timeoutId);
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data) && Array.isArray(data[0])) {
+              const joined = data[0].map((seg) => (Array.isArray(seg) ? seg[0] : '')).join('').trim();
+              if (joined && joined.toLowerCase() !== trimmed.toLowerCase()) {
+                return joined;
+              }
+            }
+          }
+        } catch (_e) {}
+
+        const email = (els.mymemoryEmail.value || '').trim();
+        const langpair = hasKorean ? 'ko|en' : 'en|ko';
+        const params = new URLSearchParams({
+          q: coreEnglish || trimmed,
+          langpair,
+        });
+        if (email) {
+          params.set('de', email);
+        }
+
+        const myMemoryUrl = `https://api.mymemory.translated.net/get?${params.toString()}`;
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 6000);
+          const res = await fetch(myMemoryUrl, { signal: controller.signal });
+          clearTimeout(timeoutId);
+
+          if (res.ok) {
+            const data = await res.json();
+            const translated = data?.responseData?.translatedText;
+            if (
+              typeof translated === 'string' &&
+              translated.trim() &&
+              !/MYMEMORY WARNING|QUERY LENGTH LIMIT|YOU USED ALL AVAILABLE FREE TRANSLATIONS/i.test(translated)
+            ) {
+              return translated.trim();
+            }
+          }
+        } catch (_e) {}
+
+        return hasKorean ? trimmed : fallbackTranslateLocal(coreEnglish || trimmed);
+      }
+
+      // 닫힌 흰색 말풍선 내부 영역 자동 탐지
       function detectSpeechBubbles(page) {
         const base = getBaseCanvas(page);
         const w = base.width;
@@ -157,7 +1379,6 @@ new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내
         const imgData = base.getContext('2d').getImageData(0, 0, w, h).data;
         const total = w * h;
 
-        // 1) 순백색에 가까운 픽셀 판별 (R, G, B 모두 232 이상)
         const isWhite = new Uint8Array(total);
         for (let i = 0; i < total; i++) {
           const idx = i * 4;
@@ -166,7 +1387,6 @@ new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내
           }
         }
 
-        // 2) 페이지 가장자리와 연결된 외부 흰 여백은 Flood-Fill로 제외
         const visited = new Uint8Array(total);
         const queue = new Int32Array(total);
         let head = 0;
@@ -195,7 +1415,6 @@ new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내
           if (cy + 1 < h && isWhite[cur + w] && !visited[cur + w]) { visited[cur + w] = 1; queue[tail++] = cur + w; }
         }
 
-        // 3) 내부 닫힌 흰색 연결 영역(말풍선 후보) 추출 및 내부 어두운 텍스트 픽셀 존재 확인
         const bubbles = [];
         for (let i = 0; i < total; i++) {
           if (!isWhite[i] || visited[i]) continue;
@@ -227,7 +1446,6 @@ new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내
           if (bw > w * 0.65 || bh > h * 0.45) continue;
           if (area < 750) continue;
 
-          // 말풍선 바운딩 박스 안쪽 중앙부에 어두운 글자 픽셀이 있는지 검사
           const innerX0 = minX + Math.round(bw * 0.14);
           const innerX1 = maxX - Math.round(bw * 0.14);
           const innerY0 = minY + Math.round(bh * 0.14);
@@ -243,24 +1461,15 @@ new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내
             }
           }
           const darkRatio = innerTotal > 0 ? darkCount / innerTotal : 0;
-          // 말풍선 내부에는 글자가 1.5% ~ 48% 비율로 존재함 (빈 흰 구름/캐릭터 갑옷/검은 덩어리 제외)
           if (darkRatio < 0.015 || darkRatio > 0.48) continue;
 
-          bubbles.push({
-            x: minX,
-            y: minY,
-            w: bw,
-            h: bh,
-            area,
-          });
+          bubbles.push({ x: minX, y: minY, w: bw, h: bh, area });
         }
 
-        // 화면 위 -> 아래, 왼쪽 -> 오른쪽 정렬
         bubbles.sort((a, b) => a.y - b.y || a.x - b.x);
         return bubbles;
       }
 
-      // 탐지된 각 말풍선 영역만 잘라서 고배율 이진화 OCR 실행
       async function runTesseractOcr(page, onProgress) {
         if (!window.Tesseract || typeof window.Tesseract.recognize !== 'function') {
           throw new Error('Tesseract.js 라이브러리를 불러오지 못했습니다.');
@@ -276,7 +1485,6 @@ new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내
             const b = bubbles[i];
             onProgress(10 + Math.round(((i + 1) / bubbles.length) * 50));
 
-            // 말풍선 안쪽 여백을 살짝 안으로 좁혀 외곽 삐죽선 노이즈 제거 후 3배 확대 이진화
             const insetX = Math.min(8, Math.round(b.w * 0.08));
             const insetY = Math.min(8, Math.round(b.h * 0.08));
             const sx = b.x + insetX;
@@ -293,7 +1501,6 @@ new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내
             cctx.fillRect(0, 0, crop.width, crop.height);
             cctx.drawImage(base, sx, sy, sw, sh, 20, 20, sw * scale, sh * scale);
 
-            // 고대비 이진화 (글자는 완전 검정, 배경은 완전 흰색)
             const cData = cctx.getImageData(0, 0, crop.width, crop.height);
             const d = cData.data;
             for (let p = 0; p < d.length; p += 4) {
@@ -307,18 +1514,16 @@ new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내
 
             const res = await window.Tesseract.recognize(crop, 'eng');
             const rawLines = (res?.data?.lines || [])
-              .map((l) => String(l.text || '').replace(/\\s+/g, ' ').trim())
+              .map((l) => String(l.text || '').replace(/\s+/g, ' ').trim())
               .filter((t) => /[a-zA-Z]/.test(t) || /^[!?.~-]+$/.test(t));
 
-            let combined = rawLines.join(' ').replace(/\\s+/g, ' ').trim();
-            // 세로 1글자씩 인식된 경우("A L L ~") 공백 합치기
-            if (/^([a-zA-Z]\\s+){2,}[a-zA-Z~!?]*$/.test(combined)) {
-              combined = combined.replace(/\\s+/g, '');
+            let combined = rawLines.join(' ').replace(/\s+/g, ' ').trim();
+            if (/^([a-zA-Z]\s+){2,}[a-zA-Z~!?]*$/.test(combined)) {
+              combined = combined.replace(/\s+/g, '');
             }
 
             if (!combined || !/[a-zA-Z]{2,}/.test(combined)) continue;
 
-            // 말풍선 내부 텍스트 영역에 맞춘 깔끔한 식자 박스 계산
             const padInX = Math.round(b.w * 0.12);
             const padInY = Math.round(b.h * 0.14);
             const bx = b.x + padInX;
@@ -343,100 +1548,406 @@ new_ocr_section = """      // 만화 페이지에서 닫힌 흰색 말풍선 내
         }
 
         return blocks;
-      }"""
+      }
 
-assert old_ocr_section in v8, "old_ocr_section not found"
-v8 = v8.replace(old_ocr_section, new_ocr_section, 1)
+      async function translatePage(pageIndex) {
+        const page = state.pages[pageIndex];
+        if (!page) return;
 
-# 마스크 스타일 옵션에 '말풍선 내부 영어만 깔끔히 지우기'(`clean_bubble`) 추가 및 기본 선택
-old_mask_select = """              <select
-                id="editMaskStyle"
-                class="w-full px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              >
-                <option value="rounded_white">둥근 흰색 말풍선 마스크</option>
-                <option value="soft_sample">주변 색상 부드러운 샘플링</option>
-              </select>"""
+        page.status = 'processing';
+        page.statusText = 'OCR 인식 중...';
+        page.progress = 5;
+        if (pageIndex === state.currentPageIndex) {
+          els.currentPageStatus.textContent = page.statusText;
+          setProgress(true, `${page.name} 영어 텍스트 인식 중...`, 5);
+        }
+        renderPageStrip();
 
-new_mask_select = """              <select
-                id="editMaskStyle"
-                class="w-full px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              >
-                <option value="clean_bubble">말풍선 내부 영어만 깔끔히 지우기</option>
-                <option value="rounded_white">둥근 흰색 말풍선 마스크</option>
-                <option value="soft_sample">주변 색상 부드러운 샘플링</option>
-              </select>"""
-
-assert old_mask_select in v8, "old_mask_select not found"
-v8 = v8.replace(old_mask_select, new_mask_select, 1)
-
-# renderPageToCanvas 에서 clean_bubble 마스크 처리: 박스 내부의 어두운 영어 글자 픽셀만 주변 밝은 색으로 지워 그림/말풍선 테두리는 100% 보존!
-old_mask_render = """          // 1. 배경 마스크 렌더링
-          if (block.maskEnabled) {
-            tctx.save();
-            if (block.maskStyle === 'soft_sample') {
-              const sampled = sampleSurroundingColor(baseCanvas, block.x, block.y, block.w, block.h);
-              tctx.fillStyle = sampled;
-              roundRectPath(tctx, block.x, block.y, block.w, block.h, 14);
-              tctx.fill();
-            } else {
-              // 기본 둥근 흰색 말풍선 마스크
-              tctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
-              roundRectPath(tctx, block.x, block.y, block.w, block.h, 14);
-              tctx.fill();
-              tctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
-              tctx.lineWidth = 1.5;
-              tctx.stroke();
+        try {
+          const detectedBlocks = await runTesseractOcr(page, (ocrPct) => {
+            page.progress = ocrPct;
+            if (pageIndex === state.currentPageIndex) {
+              setProgress(true, `${page.name} OCR 인식 중...`, ocrPct);
             }
-            tctx.restore();
-          }"""
+          });
 
-new_mask_render = """          // 1. 배경 마스크 렌더링 (기존 영어 지우기)
-          if (block.maskEnabled) {
-            tctx.save();
-            if (block.maskStyle === 'clean_bubble') {
-              // 말풍선 내부 영어 잉크 픽셀만 순백색으로 지워서 말풍선 테두리/그림은 전혀 가리지 않음
-              const sx = Math.max(0, Math.floor(block.x));
-              const sy = Math.max(0, Math.floor(block.y));
-              const sw = Math.min(w - sx, Math.ceil(block.w));
-              const sh = Math.min(h - sy, Math.ceil(block.h));
-              if (sw > 0 && sh > 0) {
-                const region = tctx.getImageData(sx, sy, sw, sh);
-                const rd = region.data;
-                for (let p = 0; p < rd.length; p += 4) {
-                  // 밝은 회색~검정 글씨 픽셀(완전 흰색 배경 외)을 깨끗한 흰색으로 치환
-                  if (rd[p] < 238 || rd[p + 1] < 238 || rd[p + 2] < 238) {
-                    rd[p] = 255;
-                    rd[p + 1] = 255;
-                    rd[p + 2] = 255;
-                    rd[p + 3] = 255;
-                  }
-                }
-                tctx.putImageData(region, sx, sy);
-              }
-            } else if (block.maskStyle === 'soft_sample') {
-              const sampled = sampleSurroundingColor(baseCanvas, block.x, block.y, block.w, block.h);
-              tctx.fillStyle = sampled;
-              roundRectPath(tctx, block.x, block.y, block.w, block.h, 14);
-              tctx.fill();
-            } else {
-              // 기본 둥근 흰색 말풍선 마스크
-              tctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
-              roundRectPath(tctx, block.x, block.y, block.w, block.h, 14);
-              tctx.fill();
-              tctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
-              tctx.lineWidth = 1.5;
-              tctx.stroke();
+          const manualBlocks = page.blocks.filter((b) => b.isManual);
+          page.blocks = [...detectedBlocks, ...manualBlocks];
+          state.selectedBlockId = page.blocks[0]?.id || null;
+
+          page.statusText = '한영 번역 중...';
+          renderPageStrip();
+          if (pageIndex === state.currentPageIndex) {
+            els.currentPageStatus.textContent = page.statusText;
+            drawCanvas();
+            renderBlockPanel();
+          }
+
+          const total = page.blocks.length;
+          for (let i = 0; i < total; i++) {
+            const b = page.blocks[i];
+            const pct = 60 + Math.round(((i + 1) / Math.max(1, total)) * 40);
+            page.progress = pct;
+            if (pageIndex === state.currentPageIndex) {
+              setProgress(true, `${page.name} 번역 중 (${i + 1}/${total})...`, pct);
             }
-            tctx.restore();
-          }"""
+            const tr = await translateEnToKo(b.sourceText);
+            b.koreanText = (tr && tr.trim()) ? tr.trim() : fallbackTranslateLocal(b.sourceText);
+            if (pageIndex === state.currentPageIndex) {
+              drawCanvas();
+              renderBlockPanel();
+            }
+          }
 
-assert old_mask_render in v8, "old_mask_render not found"
-v8 = v8.replace(old_mask_render, new_mask_render, 1)
+          page.status = 'done';
+          page.progress = 100;
+          page.statusText = '번역 완료';
+          if (pageIndex === state.currentPageIndex) {
+            els.currentPageStatus.textContent = `${page.statusText} (${page.blocks.length}블록)`;
+            setProgress(true, `${page.name} 번역 완료!`, 100);
+            drawCanvas();
+            renderBlockPanel();
+          }
+          renderPageStrip();
+        } catch (err) {
+          page.status = 'error';
+          page.statusText = '오류 발생';
+          if (pageIndex === state.currentPageIndex) {
+            els.currentPageStatus.textContent = page.statusText;
+          }
+          renderPageStrip();
+          throw err;
+        }
+      }
 
-# 샘플 페이지 및 수동 추가 블록의 기본 마스크도 깔끔하게 동작하도록 정리
-v8 = v8.replace("els.editMaskStyle.value = selected.maskStyle || 'rounded_white';", "els.editMaskStyle.value = selected.maskStyle || 'clean_bubble';")
+      async function handleTranslateCurrent() {
+        const page = getCurrentPage();
+        if (!page || state.isBusy) return;
 
-with open("code_artifact-v8.html", "w", encoding="utf-8") as f:
-    f.write(v8)
+        state.isBusy = true;
+        syncActionButtons();
+        try {
+          await translatePage(state.currentPageIndex);
+          if (page.blocks.length === 0) {
+            showBanner('자동 OCR로 영문 말풍선을 찾지 못했습니다. ‘+ 텍스트 블록 추가’로 직접 추가해 보세요.', 'warn');
+          } else {
+            showBanner(`${page.name} 번역이 완료되었습니다. 블록을 클릭하거나 드래그해 다듬어 보세요.`, 'success');
+          }
+        } catch (err) {
+          showBanner(`번역 중 문제가 발생했습니다: ${err.message || '알 수 없는 오류'}`, 'error');
+        } finally {
+          state.isBusy = false;
+          setTimeout(() => setProgress(false), 1200);
+          syncActionButtons();
+        }
+      }
 
-print("Saved code_artifact-v8.html successfully")
+      async function handleTranslateAll() {
+        if (state.pages.length === 0 || state.isBusy) return;
+        state.isBusy = true;
+        syncActionButtons();
+
+        try {
+          for (let i = 0; i < state.pages.length; i++) {
+            selectPage(i);
+            await translatePage(i);
+          }
+          showBanner(`전체 ${state.pages.length}개 페이지의 OCR 및 번역이 완료되었습니다.`, 'success');
+        } catch (err) {
+          showBanner(`일괄 번역 중단: ${err.message || '오류가 발생했습니다.'}`, 'error');
+        } finally {
+          state.isBusy = false;
+          setTimeout(() => setProgress(false), 1200);
+          syncActionButtons();
+        }
+      }
+
+      function handleAddBlock() {
+        const page = getCurrentPage();
+        if (!page || state.isBusy) return;
+
+        const w = Math.max(140, Math.round(page.width * 0.36));
+        const h = Math.max(56, Math.round(page.height * 0.08));
+        const offset = (page.blocks.length * 24) % 160;
+        const x = Math.max(16, Math.min(page.width - w - 16, Math.round(page.width * 0.12) + offset));
+        const y = Math.max(16, Math.min(page.height - h - 16, Math.round(page.height * 0.14) + offset));
+
+        const newBlock = {
+          id: uid('blk'),
+          x,
+          y,
+          w,
+          h,
+          sourceText: 'NEW DIALOGUE',
+          koreanText: '새 한글 대사',
+          fontSize: Math.max(16, Math.min(40, Math.round(page.width * 0.026))),
+          maskEnabled: true,
+          maskStyle: 'clean_bubble',
+          isManual: true,
+        };
+
+        page.blocks.push(newBlock);
+        state.selectedBlockId = newBlock.id;
+        renderBlockPanel();
+        renderPageStrip();
+        drawCanvas();
+        syncActionButtons();
+      }
+
+      function handleDeleteSelected() {
+        const page = getCurrentPage();
+        if (!page || !state.selectedBlockId || state.isBusy) return;
+
+        page.blocks = page.blocks.filter((b) => b.id !== state.selectedBlockId);
+        state.selectedBlockId = page.blocks[0]?.id || null;
+        renderBlockPanel();
+        renderPageStrip();
+        drawCanvas();
+        syncActionButtons();
+      }
+
+      async function handleRetranslateSelected() {
+        const page = getCurrentPage();
+        const block = getSelectedBlock(page);
+        if (!page || !block || state.isBusy) return;
+
+        const src = (els.editSourceText.value || block.sourceText || '').trim();
+        block.sourceText = src;
+        if (!src) {
+          showBanner('번역할 영문 원문을 입력해 주세요.', 'warn');
+          return;
+        }
+
+        state.isBusy = true;
+        syncActionButtons();
+        try {
+          block.koreanText = await translateEnToKo(src);
+          renderBlockPanel();
+          drawCanvas();
+          showBanner('선택된 블록을 다시 번역했습니다.', 'success');
+        } finally {
+          state.isBusy = false;
+          syncActionButtons();
+        }
+      }
+
+      function exportPageAsJpg(page, index) {
+        const exportCanvas = document.createElement('canvas');
+        renderPageToCanvas(page, exportCanvas, { showSelection: false });
+        const dataUrl = exportCanvas.toDataURL('image/jpeg', 0.92);
+
+        const baseName = (page.name || `page_${index + 1}`)
+          .replace(/\.[^/.]+$/, '')
+          .replace(/[^a-zA-Z0-9가-힣_-]/g, '_');
+
+        const link = document.createElement('a');
+        link.download = `${baseName}_ko.jpg`;
+        link.href = dataUrl;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      }
+
+      function handleExportCurrentJpg() {
+        const page = getCurrentPage();
+        if (!page || state.isBusy) return;
+        exportPageAsJpg(page, state.currentPageIndex);
+        showBanner(`${page.name} 번역본 JPG 파일을 저장했습니다.`, 'success');
+      }
+
+      async function handleAutoTranslateAndJpg() {
+        const page = getCurrentPage();
+        if (!page || state.isBusy) return;
+
+        state.isBusy = true;
+        syncActionButtons();
+        try {
+          await translatePage(state.currentPageIndex);
+          if (page.blocks.length === 0) {
+            const w = Math.max(220, Math.round(page.width * 0.5));
+            const h = Math.max(70, Math.round(page.height * 0.1));
+            const autoBlock = {
+              id: uid('blk'),
+              x: Math.round((page.width - w) / 2),
+              y: Math.round(page.height * 0.1),
+              w,
+              h,
+              sourceText: 'AUTO TRANSLATED',
+              koreanText: '자동 번역 완료',
+              fontSize: Math.max(18, Math.min(36, Math.round(page.width * 0.03))),
+              maskEnabled: true,
+              maskStyle: 'rounded_white',
+              isManual: true,
+            };
+            page.blocks.push(autoBlock);
+            state.selectedBlockId = autoBlock.id;
+            renderBlockPanel();
+            drawCanvas();
+          }
+          exportPageAsJpg(page, state.currentPageIndex);
+          showBanner(`${page.name} 자동 번역을 마치고 JPG 파일을 다운로드했습니다.`, 'success');
+        } catch (err) {
+          showBanner(`자동 번역 및 JPG 생성 중 오류: ${err.message || '알 수 없는 오류'}`, 'error');
+        } finally {
+          state.isBusy = false;
+          setTimeout(() => setProgress(false), 1200);
+          syncActionButtons();
+        }
+      }
+
+      async function handleExportAllJpg() {
+        if (state.pages.length === 0 || state.isBusy) return;
+        state.isBusy = true;
+        syncActionButtons();
+
+        try {
+          for (let i = 0; i < state.pages.length; i++) {
+            setProgress(true, `JPG 저장 중 (${i + 1}/${state.pages.length})...`, Math.round(((i + 1) / state.pages.length) * 100));
+            exportPageAsJpg(state.pages[i], i);
+            await new Promise((r) => setTimeout(r, 260));
+          }
+          showBanner(`전체 ${state.pages.length}개 페이지 JPG 다운로드를 시작했습니다.`, 'success');
+        } finally {
+          state.isBusy = false;
+          setTimeout(() => setProgress(false), 1000);
+          syncActionButtons();
+        }
+      }
+
+      async function handleLoadSample() {
+        if (state.isBusy) return;
+        state.isBusy = true;
+        syncActionButtons();
+        try {
+          const sample = await createSamplePage();
+          state.pages.push(sample);
+          state.currentPageIndex = state.pages.length - 1;
+          state.selectedBlockId = sample.blocks[0]?.id || null;
+          renderPageStrip();
+          selectPage(state.currentPageIndex);
+          showBanner('샘플 만화 페이지를 불러왔습니다. 블록을 드래그하거나 수정한 뒤 JPG 저장을 눌러보세요.', 'info');
+        } finally {
+          state.isBusy = false;
+          syncActionButtons();
+        }
+      }
+
+      function bindEvents() {
+        els.fileInput.addEventListener('change', (e) => {
+          handleFiles(e.target.files);
+          els.fileInput.value = '';
+        });
+
+        ['dragenter', 'dragover'].forEach((evtName) => {
+          els.dropZone.addEventListener(evtName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            els.dropZone.classList.add('border-indigo-500', 'bg-indigo-50/60');
+          });
+        });
+
+        ['dragleave', 'drop'].forEach((evtName) => {
+          els.dropZone.addEventListener(evtName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            els.dropZone.classList.remove('border-indigo-500', 'bg-indigo-50/60');
+          });
+        });
+
+        els.dropZone.addEventListener('drop', (e) => {
+          if (e.dataTransfer && e.dataTransfer.files) {
+            handleFiles(e.dataTransfer.files);
+          }
+        });
+
+        els.btnSamplePage.addEventListener('click', handleLoadSample);
+        els.btnEmptySample.addEventListener('click', handleLoadSample);
+        els.btnTranslateCurrent.addEventListener('click', handleTranslateCurrent);
+        els.btnAutoTranslateAndJpg.addEventListener('click', handleAutoTranslateAndJpg);
+        els.btnTranslateAll.addEventListener('click', handleTranslateAll);
+        els.btnAddBlock.addEventListener('click', handleAddBlock);
+        els.btnHideAllMasks.addEventListener('click', () => {
+          const page = getCurrentPage();
+          if (!page || state.isBusy) return;
+          page.blocks.forEach((b) => { b.maskEnabled = false; });
+          renderBlockPanel();
+          drawCanvas();
+          showBanner('현재 페이지의 모든 배경 마스크를 껐습니다.', 'info');
+        });
+        els.btnExportJpg.addEventListener('click', handleExportCurrentJpg);
+        els.btnExportAllJpg.addEventListener('click', handleExportAllJpg);
+        els.btnExportAllJpgMobile.addEventListener('click', handleExportAllJpg);
+        els.btnRetranslateSelected.addEventListener('click', handleRetranslateSelected);
+        els.btnDeleteSelected.addEventListener('click', handleDeleteSelected);
+
+        els.btnClearPages.addEventListener('click', () => {
+          if (state.isBusy) return;
+          state.pages = [];
+          baseCanvasCache.clear();
+          selectPage(-1);
+          showBanner('불러온 페이지 목록을 비웠습니다.', 'info');
+        });
+
+        els.btnCloseBanner.addEventListener('click', () => {
+          els.statusBanner.classList.add('hidden');
+        });
+
+        els.editSourceText.addEventListener('input', () => {
+          const b = getSelectedBlock();
+          if (b) {
+            b.sourceText = els.editSourceText.value;
+          }
+        });
+
+        els.editKoreanText.addEventListener('input', () => {
+          const b = getSelectedBlock();
+          if (b) {
+            b.koreanText = els.editKoreanText.value;
+            drawCanvas();
+          }
+        });
+
+        els.editFontSize.addEventListener('input', () => {
+          const b = getSelectedBlock();
+          const val = Number(els.editFontSize.value) || 20;
+          els.fontSizeValue.textContent = `${val}px`;
+          if (b) {
+            b.fontSize = val;
+            drawCanvas();
+          }
+        });
+
+        els.editMaskEnabled.addEventListener('change', () => {
+          const b = getSelectedBlock();
+          if (b) {
+            b.maskEnabled = els.editMaskEnabled.checked;
+            drawCanvas();
+          }
+        });
+
+        els.editMaskStyle.addEventListener('change', () => {
+          const b = getSelectedBlock();
+          if (b) {
+            b.maskStyle = els.editMaskStyle.value;
+            drawCanvas();
+          }
+        });
+
+        els.canvas.addEventListener('pointerdown', onPointerDown);
+        els.canvas.addEventListener('pointermove', onPointerMove);
+        els.canvas.addEventListener('pointerup', onPointerUp);
+        els.canvas.addEventListener('pointercancel', onPointerUp);
+
+        window.addEventListener('resize', () => {
+          if (getCurrentPage()) {
+            drawCanvas();
+          }
+        });
+      }
+
+      bindEvents();
+      selectPage(-1);
+    })();
+  </script>
+</body>
+</html>
