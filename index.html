@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>코믹·이미지 한글 번역기 v2 (오인식 필터 & 수동 식자)</title>
+  <title>코믹·이미지 한글 번역기 v3</title>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <style>
     :root {
@@ -122,7 +122,7 @@
     .main-layout {
       flex: 1;
       display: grid;
-      grid-template-columns: 220px 1fr 330px;
+      grid-template-columns: 220px minmax(0, 1fr) 330px;
       min-height: 0;
     }
 
@@ -350,16 +350,16 @@
   <header>
     <div class="brand">
       <span>코믹·이미지 한글 번역기</span>
-      <span class="badge">v2 노이즈 필터 &amp; 말풍선 지정</span>
+      <span class="badge">v3 로딩 안정화</span>
     </div>
 
     <div class="toolbar">
-      <input type="file" id="fileInput" accept="image/*,.jpg,.jpeg,.png,.webp" multiple hidden />
-      <button id="btnAddFiles" class="primary">이미지 불러오기 (JPG/PNG)</button>
-      <button id="btnDrawMode" disabled>말풍선 직접 그리기: OFF</button>
-      <button id="btnRunOcr" disabled>선택 페이지 말풍선 자동 인식·번역</button>
-      <button id="btnClearBlocks" class="danger" disabled>현재 페이지 블록 전체 삭제</button>
-      <button id="btnExportJpg" class="primary" disabled>JPG 저장</button>
+      <input type="file" id="fileInput" accept="image/*" multiple hidden />
+      <button type="button" id="btnAddFiles" class="primary">이미지 불러오기 (JPG/PNG)</button>
+      <button type="button" id="btnDrawMode" disabled>말풍선 직접 그리기: OFF</button>
+      <button type="button" id="btnRunOcr" disabled>선택 페이지 말풍선 자동 인식·번역</button>
+      <button type="button" id="btnClearBlocks" class="danger" disabled>현재 페이지 블록 전체 삭제</button>
+      <button type="button" id="btnExportJpg" class="primary" disabled>JPG 저장</button>
     </div>
   </header>
 
@@ -381,7 +381,7 @@
         <span>팁: 블록 클릭 선택 · 드래그 이동 · 우하단 핸들 크기 조절 · Delete/Backspace 삭제</span>
       </div>
       <div class="canvas-wrapper" id="canvasWrapper">
-        <canvas id="editorCanvas"></canvas>
+        <canvas id="editorCanvas" width="320" height="200"></canvas>
       </div>
     </section>
 
@@ -447,11 +447,11 @@
 
   <script>
     const state = {
-      pages: [], // { name, img, width, height, blocks: [{ id, x, y, w, h, orig, ko, confidence }] }
+      pages: [], // { name, srcUrl, img, width, height, blocks: [{ id, x, y, w, h, orig, ko, confidence }] }
       selectedPageIdx: -1,
       selectedBlockId: null,
       drawMode: false,
-      dragState: null, // { type: 'create' | 'move' | 'resize', startX, startY, origBlock, blockId }
+      dragState: null,
       settings: {
         maxWidthRatio: 0.42,
         minConfidence: 58,
@@ -511,7 +511,6 @@
       els.btnDrawMode.classList.toggle('active', state.drawMode);
     }
 
-    // 슬라이더/셀렉트 바인딩
     function bindControls() {
       els.maxWidthRatio.addEventListener('input', () => {
         state.settings.maxWidthRatio = Number(els.maxWidthRatio.value) / 100;
@@ -546,51 +545,85 @@
       });
     }
 
-    // 파일 불러오기
-    els.btnAddFiles.addEventListener('click', () => els.fileInput.click());
+    // 파일 불러오기 (Object URL + decode 방식으로 안정성 강화)
+    els.btnAddFiles.addEventListener('click', () => {
+      try {
+        if (typeof els.fileInput.showPicker === 'function') {
+          els.fileInput.showPicker();
+        } else {
+          els.fileInput.click();
+        }
+      } catch {
+        els.fileInput.click();
+      }
+    });
 
     els.fileInput.addEventListener('change', async (e) => {
       const files = Array.from(e.target.files || []);
       if (!files.length) return;
 
+      let loadedCount = 0;
       for (const file of files) {
-        const dataUrl = await readFileAsDataURL(file);
-        const img = await loadImage(dataUrl);
-        state.pages.push({
-          name: file.name,
-          img,
-          width: img.naturalWidth || img.width,
-          height: img.naturalHeight || img.height,
-          blocks: []
-        });
-      }
-
-      if (state.selectedPageIdx === -1 && state.pages.length > 0) {
-        state.selectedPageIdx = 0;
+        const objectUrl = URL.createObjectURL(file);
+        try {
+          const img = await loadImage(objectUrl);
+          const w = img.naturalWidth || img.width;
+          const h = img.naturalHeight || img.height;
+          if (!w || !h) {
+            URL.revokeObjectURL(objectUrl);
+            continue;
+          }
+          state.pages.push({
+            name: file.name,
+            srcUrl: objectUrl,
+            img,
+            width: w,
+            height: h,
+            blocks: []
+          });
+          loadedCount++;
+        } catch (err) {
+          console.warn('이미지 로드 실패:', file.name, err);
+          URL.revokeObjectURL(objectUrl);
+        }
       }
 
       els.fileInput.value = '';
-      renderPageList();
-      selectPage(state.selectedPageIdx);
-      setStatus(`${files.length}개 이미지를 불러왔습니다.`, 'ok');
+
+      if (loadedCount > 0) {
+        const targetIdx = state.selectedPageIdx >= 0 ? state.selectedPageIdx : 0;
+        renderPageList();
+        selectPage(targetIdx);
+        setStatus(`${loadedCount}개 이미지를 불러왔습니다.`, 'ok');
+      } else {
+        setStatus('이미지를 불러오지 못했습니다. JPG/PNG 파일인지 확인해 주세요.', 'warn');
+      }
     });
 
-    function readFileAsDataURL(file) {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-    }
+    async function loadImage(src) {
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = src;
 
-    function loadImage(src) {
-      return new Promise((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => resolve(img);
-        img.onerror = reject;
-        img.src = src;
+      if (typeof img.decode === 'function') {
+        try {
+          await img.decode();
+          return img;
+        } catch {
+          // decode 미지원/실패 시 onload 폴백
+        }
+      }
+
+      await new Promise((resolve, reject) => {
+        if (img.complete && img.naturalWidth > 0) {
+          resolve();
+          return;
+        }
+        img.onload = () => resolve();
+        img.onerror = (err) => reject(err);
       });
+
+      return img;
     }
 
     function renderPageList() {
@@ -603,19 +636,34 @@
       state.pages.forEach((p, idx) => {
         const div = document.createElement('div');
         div.className = `page-item ${idx === state.selectedPageIdx ? 'selected' : ''}`;
-        div.innerHTML = `
-          <img src="${p.img.src}" alt="${escapeHtml(p.name)}" />
-          <div class="page-meta">
-            <div class="page-name">${escapeHtml(p.name)}</div>
-            <div class="page-sub">블록 ${p.blocks.length}개 · ${p.width}×${p.height}</div>
-          </div>
-        `;
+
+        const thumb = document.createElement('img');
+        thumb.src = p.srcUrl;
+        thumb.alt = p.name;
+
+        const meta = document.createElement('div');
+        meta.className = 'page-meta';
+
+        const nameEl = document.createElement('div');
+        nameEl.className = 'page-name';
+        nameEl.textContent = p.name;
+
+        const subEl = document.createElement('div');
+        subEl.className = 'page-sub';
+        subEl.textContent = `블록 ${p.blocks.length}개 · ${p.width}×${p.height}`;
+
+        meta.appendChild(nameEl);
+        meta.appendChild(subEl);
+        div.appendChild(thumb);
+        div.appendChild(meta);
+
         div.addEventListener('click', () => selectPage(idx));
         els.pageList.appendChild(div);
       });
     }
 
     function selectPage(idx) {
+      if (idx < 0 || idx >= state.pages.length) return;
       state.selectedPageIdx = idx;
       state.selectedBlockId = null;
       const page = getCurrentPage();
@@ -630,7 +678,7 @@
       renderCanvas();
     }
 
-    // 노이즈/오인식 필터링 로직 (거대한 흰 박스 및 기호 깨짐 방지)
+    // 노이즈/오인식 필터링 로직
     function isValidDialogueBlock(text, confidence, bbox, imgW, imgH) {
       const cleaned = (text || '').replace(/\s+/g, ' ').trim();
       if (!cleaned || cleaned.length < 2) return false;
@@ -640,18 +688,14 @@
       const h = bbox.y1 - bbox.y0;
       if (w < 18 || h < 12) return false;
 
-      // 만화 한 말풍선/대사 영역 대비 지나치게 넓은 가로 막대 제외
       if (w > imgW * state.settings.maxWidthRatio) return false;
-      // 세로로 지나치게 길거나 납작한 노이즈 제외
       if (w / Math.max(h, 1) > 14 || h / Math.max(w, 1) > 8) return false;
 
-      // 알파벳/숫자/한글 비율 검사 (기호, 괄호, 슬래시, 물결선 위주 오인식 제거)
       const meaningfulChars = (cleaned.match(/[A-Za-z0-9가-힣]/g) || []).length;
       const alphaChars = (cleaned.match(/[A-Za-z가-힣]/g) || []).length;
       if (alphaChars < 2) return false;
       if (meaningfulChars / cleaned.length < 0.55) return false;
 
-      // 짧은 잡음 토큰 패턴 차단 (예: "vr. 7 7", "(=)g", "AN oR Jos")
       const words = cleaned.split(/\s+/);
       const shortSymbolLikeWords = words.filter(word => {
         const lettersOnly = word.replace(/[^A-Za-z가-힣]/g, '');
@@ -662,7 +706,6 @@
       return true;
     }
 
-    // 무료 번역 (MyMemory API)
     async function translateToKorean(text) {
       const query = encodeURIComponent(text);
       const url = `https://api.mymemory.translated.net/get?q=${query}&langpair=en|ko`;
@@ -681,7 +724,6 @@
       }
     }
 
-    // OCR 및 번역 실행 (선택 페이지 또는 지정 영역)
     els.btnRunOcr.addEventListener('click', async () => {
       const page = getCurrentPage();
       if (!page) return;
@@ -690,8 +732,9 @@
       els.ocrProgressText.textContent = 'OCR 엔진 초기화 중...';
       setStatus('영문 텍스트 인식 및 노이즈 필터링 중...', 'warn');
 
+      let worker = null;
       try {
-        const worker = await Tesseract.createWorker('eng', 1, {
+        worker = await Tesseract.createWorker('eng', 1, {
           logger: (m) => {
             if (m.status === 'recognizing text' && typeof m.progress === 'number') {
               els.ocrProgressText.textContent = `인식 진행률: ${Math.round(m.progress * 100)}%`;
@@ -700,9 +743,6 @@
         });
 
         const ret = await worker.recognize(page.img);
-        await worker.terminate();
-
-        // 단어/라인 단위 중 필터를 통과한 유효 블록만 선별
         const rawLines = ret?.data?.lines || [];
         const candidates = [];
 
@@ -724,10 +764,8 @@
           }
         }
 
-        // 겹치는 중복 박스 병합/제거
         const filtered = deduplicateBlocks(candidates);
 
-        // 기존 블록에 이어 추가할지 교체할지 (기존 블록이 있으면 새로 추가)
         let addedCount = 0;
         for (const cand of filtered) {
           setStatus(`번역 중 (${++addedCount}/${filtered.length}): ${cand.orig}`);
@@ -752,6 +790,9 @@
         console.error(err);
         setStatus(`OCR 처리 중 오류가 발생했습니다: ${err.message}`, 'warn');
       } finally {
+        if (worker) {
+          try { await worker.terminate(); } catch {}
+        }
         els.ocrProgressText.textContent = '';
         updateButtons();
       }
@@ -774,7 +815,6 @@
       return result;
     }
 
-    // 지정 영역 OCR + 번역 (직접 그린 말풍선용)
     async function ocrAndTranslateCrop(page, x, y, w, h, blockId) {
       const sx = Math.max(0, Math.floor(x));
       const sy = Math.max(0, Math.floor(y));
@@ -789,10 +829,10 @@
       tctx.drawImage(page.img, sx, sy, sw, sh, 0, 0, sw, sh);
 
       setStatus('지정한 말풍선 영역의 영문 인식 중...', 'warn');
+      let worker = null;
       try {
-        const worker = await Tesseract.createWorker('eng');
+        worker = await Tesseract.createWorker('eng');
         const ret = await worker.recognize(tempCanvas);
-        await worker.terminate();
 
         const recognized = (ret?.data?.text || '').replace(/\s+/g, ' ').trim();
         const block = page.blocks.find(b => b.id === blockId);
@@ -811,10 +851,13 @@
       } catch (err) {
         console.error(err);
         setStatus('영역 인식 중 오류가 발생했습니다. 우측에서 직접 한글을 입력하세요.', 'warn');
+      } finally {
+        if (worker) {
+          try { await worker.terminate(); } catch {}
+        }
       }
     }
 
-    // 그리기 모드 토글
     els.btnDrawMode.addEventListener('click', () => {
       state.drawMode = !state.drawMode;
       updateButtons();
@@ -825,7 +868,6 @@
       );
     });
 
-    // 전체 블록 삭제
     els.btnClearBlocks.addEventListener('click', () => {
       const page = getCurrentPage();
       if (!page) return;
@@ -837,12 +879,10 @@
       setStatus('현재 페이지의 모든 블록을 삭제했습니다.');
     });
 
-    // JPG 내보내기
     els.btnExportJpg.addEventListener('click', () => {
       const page = getCurrentPage();
       if (!page) return;
 
-      // 선택 테두리 없이 순수 번역 결과만 렌더링하여 저장
       const prevSelected = state.selectedBlockId;
       state.selectedBlockId = null;
       renderCanvas(true);
@@ -860,9 +900,9 @@
       setStatus(`${link.download} 파일로 저장을 시작했습니다.`, 'ok');
     });
 
-    // 캔버스 좌표 변환
     function getCanvasCoords(e) {
       const rect = els.canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return { x: 0, y: 0 };
       const scaleX = els.canvas.width / rect.width;
       const scaleY = els.canvas.height / rect.height;
       return {
@@ -874,7 +914,6 @@
     function findBlockAt(x, y, blocks) {
       for (let i = blocks.length - 1; i >= 0; i--) {
         const b = blocks[i];
-        // 우하단 리사이즈 핸들 판정
         const handleSize = 18;
         if (
           x >= b.x + b.w - handleSize &&
@@ -992,7 +1031,6 @@
       }
     });
 
-    // 키보드 단축키 삭제
     window.addEventListener('keydown', (e) => {
       if (document.activeElement && ['TEXTAREA', 'INPUT', 'SELECT'].includes(document.activeElement.tagName)) {
         return;
@@ -1009,7 +1047,6 @@
       }
     });
 
-    // 주변 색상 샘플링
     function sampleBorderColor(x, y, w, h) {
       const sx = Math.max(0, Math.floor(x - 4));
       const sy = Math.max(0, Math.floor(y - 4));
@@ -1038,7 +1075,6 @@
       }
     }
 
-    // 캔버스 렌더링
     function renderCanvas(exportMode = false) {
       const page = getCurrentPage();
       if (!page) {
@@ -1066,7 +1102,6 @@
           ctx.fillRect(bx, by, bw, bh);
         }
 
-        // 한글 텍스트 줄바꿈 렌더
         if (blk.ko && blk.ko.trim()) {
           ctx.save();
           ctx.font = `700 ${fontSize}px "Malgun Gothic", "Apple SD Gothic Neo", sans-serif`;
@@ -1078,9 +1113,7 @@
           const lineHeight = fontSize * 1.25;
           const totalH = lines.length * lineHeight;
           const centerX = blk.x + blk.w / 2;
-          let startY = blk.y + blk.h / 2 - totalH / 2 + lineHeight / 2;
 
-          // 글자 크기가 영역을 넘칠 경우 자동 축소 보정
           let effectiveFont = fontSize;
           if (totalH > blk.h && lines.length > 0) {
             effectiveFont = Math.max(10, Math.floor(fontSize * (blk.h / totalH)));
@@ -1095,7 +1128,6 @@
           ctx.restore();
         }
 
-        // 편집 선택 표시 (내보내기 시 제외)
         if (!exportMode && blk.id === state.selectedBlockId) {
           ctx.save();
           ctx.strokeStyle = '#4f8cff';
@@ -1104,14 +1136,12 @@
           ctx.strokeRect(blk.x, blk.y, blk.w, blk.h);
           ctx.setLineDash([]);
 
-          // 우하단 리사이즈 핸들
           ctx.fillStyle = '#4f8cff';
           ctx.fillRect(blk.x + blk.w - 8, blk.y + blk.h - 8, 10, 10);
           ctx.restore();
         }
       }
 
-      // 직접 그리기 미리보기
       if (!exportMode && state.dragState && state.dragState.type === 'create') {
         const ds = state.dragState;
         const x = Math.min(ds.startX, ds.curX);
@@ -1152,7 +1182,6 @@
       return result.length ? result : [text];
     }
 
-    // 우측 블록 리스트 렌더링
     function renderBlockList() {
       const page = getCurrentPage();
       if (!page) {
@@ -1173,6 +1202,7 @@
         header.innerHTML = `<span>#${idx + 1} (신뢰도 ${blk.confidence}%)</span>`;
 
         const delBtn = document.createElement('button');
+        delBtn.type = 'button';
         delBtn.className = 'danger';
         delBtn.style.padding = '2px 7px';
         delBtn.style.fontSize = '11px';
@@ -1211,14 +1241,6 @@
         card.appendChild(textarea);
         els.blockList.appendChild(card);
       });
-    }
-
-    function escapeHtml(str) {
-      return String(str)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
     }
 
     bindControls();
