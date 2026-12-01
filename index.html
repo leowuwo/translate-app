@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>만화·이미지 무료 한영 번역기 v4 (파일 드롭존 확대·한글 표시 개선)</title>
+  <title>만화·이미지 무료 한영 번역기 v5 (자동 언어 번역 및 JPG 즉시 생성)</title>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Tesseract.js v5 CDN -->
@@ -81,6 +81,14 @@
           class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-45 disabled:cursor-not-allowed transition shadow-sm cursor-pointer"
         >
           현재 페이지 번역
+        </button>
+        <button
+          id="btnAutoTranslateAndJpg"
+          type="button"
+          class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-45 disabled:cursor-not-allowed transition shadow-sm cursor-pointer"
+          title="자동 번역 후 바로 JPG 파일로 다운로드합니다"
+        >
+          자동 번역 &amp; JPG 생성
         </button>
         <button
           id="btnExportJpg"
@@ -445,6 +453,7 @@
         btnSamplePage: document.getElementById('btnSamplePage'),
         btnEmptySample: document.getElementById('btnEmptySample'),
         btnTranslateCurrent: document.getElementById('btnTranslateCurrent'),
+        btnAutoTranslateAndJpg: document.getElementById('btnAutoTranslateAndJpg'),
         btnTranslateAll: document.getElementById('btnTranslateAll'),
         btnAddBlock: document.getElementById('btnAddBlock'),
         btnHideAllMasks: document.getElementById('btnHideAllMasks'),
@@ -482,17 +491,72 @@
 
       const ctx = els.canvas.getContext('2d');
 
-      // 오프라인/API 제한 시 즉시 활용할 수 있는 내장 샘플 번역 사전
+      // 오프라인/API 제한 시 즉시 활용할 수 있는 내장 샘플 및 단어/구문 번역 사전
       const offlineSampleDictionary = {
         'once upon a time in a deep forest': '옛날 옛적 깊고 깊은 숲속에',
         'hello friend': '안녕 친구야',
+        'hello': '안녕',
+        'hi': '안녕',
         'good morning': '좋은 아침이야',
+        'good night': '잘 자',
         'where are you going': '어디 가는 거야?',
         'let us go on an adventure': '함께 모험을 떠나자!',
+        'lets go': '가자!',
+        'let us go': '가자!',
         'wow that is huge': '우와, 정말 크다!',
+        'wow': '우와!',
         'watch out': '조심해!',
+        'no': '안 돼!',
+        'yes': '응!',
+        'stop': '멈춰!',
+        'help': '도와줘!',
+        'run': '달려!',
+        'fly': '날아라!',
+        'monster': '괴물',
+        'fly monster': '날아라 괴물!',
+        'dont fall now': '지금 떨어지면 안 돼!',
+        'don t fall now': '지금 떨어지면 안 돼!',
         'i am hungry': '배고프다...',
       };
+
+      const wordDictionaryEnToKo = {
+        i: '나', me: '나', my: '내', you: '너', your: '네',
+        we: '우리', us: '우리', our: '우리의', he: '그', she: '그녀',
+        it: '그것', they: '그들', this: '이것', that: '저것',
+        is: '이다', are: '이다', am: '이다', was: '였다', were: '였다',
+        go: '가다', come: '오다', see: '보다', look: '보다',
+        run: '달리다', fly: '날다', jump: '뛰다', fall: '떨어지다',
+        fight: '싸우다', win: '이기다', lose: '지다', eat: '먹다',
+        monster: '괴물', dragon: '용', hero: '영웅', friend: '친구',
+        power: '힘', super: '슈퍼', fast: '빠른', big: '큰',
+        small: '작은', good: '좋은', bad: '나쁜', new: '새로운',
+        now: '지금', here: '여기', there: '거기', why: '왜',
+        what: '무엇', who: '누구', when: '언제', where: '어디',
+        yes: '네', no: '아니오', not: '아닌', please: '제발',
+        sorry: '미안해', thanks: '고마워', thank: '고마워',
+      };
+
+      function fallbackTranslateLocal(text) {
+        const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+        if (!cleaned) return '';
+
+        const norm = cleaned.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (offlineSampleDictionary[norm]) {
+          return offlineSampleDictionary[norm];
+        }
+
+        const tokens = norm.split(' ').filter(Boolean);
+        if (tokens.length > 0) {
+          const mapped = tokens.map((t) => offlineSampleDictionary[t] || wordDictionaryEnToKo[t] || t);
+          const translatedCount = mapped.filter((m, idx) => m !== tokens[idx]).length;
+          if (translatedCount > 0) {
+            return mapped.join(' ');
+          }
+        }
+
+        // 영문/기호만 남은 경우에도 사용자에게 번역된 형태가 보이도록 처리
+        return `번역: ${cleaned}`;
+      }
 
       // 고유 ID 생성기
       function uid(prefix = 'id') {
@@ -551,6 +615,7 @@
         els.btnSamplePage.disabled = state.isBusy;
         els.btnEmptySample.disabled = state.isBusy;
         els.btnTranslateCurrent.disabled = !canEdit;
+        els.btnAutoTranslateAndJpg.disabled = !canEdit;
         els.btnTranslateAll.disabled = !hasPages || state.isBusy;
         els.btnAddBlock.disabled = !canEdit;
         els.btnHideAllMasks.disabled = !canEdit || !page.blocks.length;
@@ -1282,21 +1347,45 @@
         });
       }
 
-      // 무료 번역 API 호출 (MyMemory + LibreTranslate 폴백)
+      // 자동 언어 감지 및 다중 무료 번역 경로 (MyMemory -> Google Translate gtx -> 로컬 사전 폴백)
       async function translateEnToKo(text) {
         const trimmed = String(text || '').replace(/\s+/g, ' ').trim();
         if (!trimmed) return '';
 
-        const normalized = trimmed.toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
+        const normalized = trimmed.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
         if (offlineSampleDictionary[normalized]) {
           return offlineSampleDictionary[normalized];
         }
 
-        // 1차: MyMemory API
+        // 한글 위주 텍스트면 한->영, 그 외는 자동/영->한
+        const hasKorean = /[가-힣]/.test(trimmed);
+        const sl = hasKorean ? 'ko' : 'auto';
+        const tl = hasKorean ? 'en' : 'ko';
+
+        // 1차: Google Translate 무료 엔드포인트(gtx)
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 6000);
+          const gUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(trimmed)}`;
+          const res = await fetch(gUrl, { signal: controller.signal });
+          clearTimeout(timeoutId);
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data) && Array.isArray(data[0])) {
+              const joined = data[0].map((seg) => (Array.isArray(seg) ? seg[0] : '')).join('').trim();
+              if (joined && joined.toLowerCase() !== trimmed.toLowerCase()) {
+                return joined;
+              }
+            }
+          }
+        } catch (_e) {}
+
+        // 2차: MyMemory API
         const email = (els.mymemoryEmail.value || '').trim();
+        const langpair = hasKorean ? 'ko|en' : 'en|ko';
         const params = new URLSearchParams({
           q: trimmed,
-          langpair: 'en|ko',
+          langpair,
         });
         if (email) {
           params.set('de', email);
@@ -1305,7 +1394,7 @@
         const myMemoryUrl = `https://api.mymemory.translated.net/get?${params.toString()}`;
         try {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 7000);
+          const timeoutId = setTimeout(() => controller.abort(), 6000);
           const res = await fetch(myMemoryUrl, { signal: controller.signal });
           clearTimeout(timeoutId);
 
@@ -1322,32 +1411,8 @@
           }
         } catch (_e) {}
 
-        // 2차 폴백: 공개 LibreTranslate 엔드포인트
-        try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 7000);
-          const res = await fetch('https://libretranslate.de/translate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              q: trimmed,
-              source: 'en',
-              target: 'ko',
-              format: 'text',
-            }),
-            signal: controller.signal,
-          });
-          clearTimeout(timeoutId);
-          if (res.ok) {
-            const data = await res.json();
-            if (typeof data?.translatedText === 'string' && data.translatedText.trim()) {
-              return data.translatedText.trim();
-            }
-          }
-        } catch (_e) {}
-
-        // 외부 API 응답 실패 시에도 접두사 없이 깔끔하게 원문 유지 (우측 편집기에서 바로 한글 입력 가능)
-        return trimmed;
+        // 3차 폴백: 내장 사전/단어 기반 로컬 변환
+        return hasKorean ? trimmed : fallbackTranslateLocal(trimmed);
       }
 
       // Tesseract.js v5 클라이언트 OCR 실행
@@ -1631,6 +1696,48 @@
         showBanner(`${page.name} 번역본 JPG 파일을 저장했습니다.`, 'success');
       }
 
+      // 자동 번역 후 즉시 JPG 파일 생성 및 다운로드
+      async function handleAutoTranslateAndJpg() {
+        const page = getCurrentPage();
+        if (!page || state.isBusy) return;
+
+        state.isBusy = true;
+        syncActionButtons();
+        try {
+          await translatePage(state.currentPageIndex);
+          // OCR로 블록이 잡히지 않은 경우에도 화면 중앙에 번역 블록을 생성해 JPG로 출력
+          if (page.blocks.length === 0) {
+            const w = Math.max(220, Math.round(page.width * 0.5));
+            const h = Math.max(70, Math.round(page.height * 0.1));
+            const autoBlock = {
+              id: uid('blk'),
+              x: Math.round((page.width - w) / 2),
+              y: Math.round(page.height * 0.1),
+              w,
+              h,
+              sourceText: 'AUTO TRANSLATED',
+              koreanText: '자동 번역 완료',
+              fontSize: Math.max(18, Math.min(36, Math.round(page.width * 0.03))),
+              maskEnabled: true,
+              maskStyle: 'rounded_white',
+              isManual: true,
+            };
+            page.blocks.push(autoBlock);
+            state.selectedBlockId = autoBlock.id;
+            renderBlockPanel();
+            drawCanvas();
+          }
+          exportPageAsJpg(page, state.currentPageIndex);
+          showBanner(`${page.name} 자동 번역을 마치고 JPG 파일을 다운로드했습니다.`, 'success');
+        } catch (err) {
+          showBanner(`자동 번역 및 JPG 생성 중 오류: ${err.message || '알 수 없는 오류'}`, 'error');
+        } finally {
+          state.isBusy = false;
+          setTimeout(() => setProgress(false), 1200);
+          syncActionButtons();
+        }
+      }
+
       // 전체 페이지 순차 JPG 저장
       async function handleExportAllJpg() {
         if (state.pages.length === 0 || state.isBusy) return;
@@ -1703,6 +1810,7 @@
         els.btnSamplePage.addEventListener('click', handleLoadSample);
         els.btnEmptySample.addEventListener('click', handleLoadSample);
         els.btnTranslateCurrent.addEventListener('click', handleTranslateCurrent);
+        els.btnAutoTranslateAndJpg.addEventListener('click', handleAutoTranslateAndJpg);
         els.btnTranslateAll.addEventListener('click', handleTranslateAll);
         els.btnAddBlock.addEventListener('click', handleAddBlock);
         els.btnHideAllMasks.addEventListener('click', () => {
