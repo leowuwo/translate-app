@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>만화·이미지 무료 한영 번역기 v3 (오인식 박스 축소·그림 보호)</title>
+  <title>만화·이미지 무료 한영 번역기 v4 (파일 드롭존 확대·한글 표시 개선)</title>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Tesseract.js v5 CDN -->
@@ -118,28 +118,28 @@
     <!-- 업로드 및 API 설정 바 -->
     <section class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm">
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
-        <!-- 다중 파일 업로드 영역 -->
+        <!-- 다중 파일 업로드 영역 (넓은 드롭존 & 큰 파일 찾기 버튼) -->
         <div class="lg:col-span-7">
           <label
             id="dropZone"
             for="fileInput"
-            class="flex flex-col sm:flex-row items-center justify-between gap-3 border-2 border-dashed border-slate-300 hover:border-indigo-400 bg-slate-50/70 hover:bg-indigo-50/30 rounded-2xl p-4 transition cursor-pointer"
+            class="min-h-[148px] w-full flex flex-col sm:flex-row items-center justify-between gap-4 border-2 border-dashed border-indigo-300 hover:border-indigo-500 bg-indigo-50/35 hover:bg-indigo-50/70 rounded-2xl p-5 sm:p-6 transition cursor-pointer"
           >
-            <div class="flex items-center gap-3 text-center sm:text-left">
-              <div class="w-11 h-11 rounded-2xl bg-indigo-100 text-indigo-600 flex items-center justify-center text-xl shrink-0">
+            <div class="flex items-center gap-4 text-center sm:text-left">
+              <div class="w-14 h-14 rounded-2xl bg-indigo-600 text-white flex items-center justify-center text-2xl shrink-0 shadow-sm">
                 🖼️
               </div>
               <div>
-                <p class="text-sm font-bold text-slate-800">
-                  만화/이미지 파일 선택 또는 드래그 앤 드롭 (여러 장 가능)
+                <p class="text-base sm:text-lg font-extrabold text-slate-900">
+                  여기를 클릭하거나 이미지를 끌어다 놓으세요
                 </p>
-                <p class="text-xs text-slate-500 mt-0.5">
-                  JPG, PNG, WebP 지원 · 오프라인이나 API 제한 시에도 샘플 캔버스로 즉시 테스트 가능
+                <p class="text-xs sm:text-sm text-slate-600 mt-1">
+                  여러 장 동시 선택 가능 · JPG, PNG, WebP 지원
                 </p>
               </div>
             </div>
-            <span class="px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-xs font-semibold text-slate-700 shrink-0 shadow-2xs">
-              파일 찾기
+            <span class="px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold shrink-0 shadow-sm transition">
+              📁 파일 찾기
             </span>
             <input
               id="fileInput"
@@ -674,7 +674,6 @@
               width: sampleCanvas.width,
               height: sampleCanvas.height,
               blocks: [
-                // OCR 전에도 바로 테스트 가능한 초기 데모 블록 제공
                 {
                   id: uid('blk'),
                   x: 85,
@@ -683,31 +682,31 @@
                   h: 82,
                   sourceText: 'ONCE UPON A TIME IN A DEEP FOREST',
                   koreanText: '옛날 옛적 깊고 깊은 숲속에',
-                  fontSize: 24,
-                  maskEnabled: true,
-                  maskStyle: 'rounded_white',
-                },
-                {
-                  id: uid('blk'),
-                  x: 315,
-                  y: 265,
-                  w: 310,
-                  h: 90,
-                  sourceText: 'GOOD MORNING!',
-                  koreanText: '좋은 아침이야!',
                   fontSize: 26,
                   maskEnabled: true,
                   maskStyle: 'rounded_white',
                 },
                 {
                   id: uid('blk'),
-                  x: 135,
-                  y: 695,
-                  w: 370,
-                  h: 90,
+                  x: 300,
+                  y: 260,
+                  w: 340,
+                  h: 100,
+                  sourceText: 'GOOD MORNING!',
+                  koreanText: '좋은 아침이야!',
+                  fontSize: 28,
+                  maskEnabled: true,
+                  maskStyle: 'rounded_white',
+                },
+                {
+                  id: uid('blk'),
+                  x: 125,
+                  y: 690,
+                  w: 390,
+                  h: 100,
                   sourceText: 'LET US GO ON AN ADVENTURE!',
                   koreanText: '함께 모험을 떠나자!',
-                  fontSize: 24,
+                  fontSize: 26,
                   maskEnabled: true,
                   maskStyle: 'rounded_white',
                 },
@@ -1283,16 +1282,17 @@
         });
       }
 
-      // MyMemory 무료 번역 API 호출 (실패 시 오프라인/폴백 처리)
+      // 무료 번역 API 호출 (MyMemory + LibreTranslate 폴백)
       async function translateEnToKo(text) {
         const trimmed = String(text || '').replace(/\s+/g, ' ').trim();
         if (!trimmed) return '';
 
-        const lower = trimmed.toLowerCase();
-        if (offlineSampleDictionary[lower]) {
-          return offlineSampleDictionary[lower];
+        const normalized = trimmed.toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
+        if (offlineSampleDictionary[normalized]) {
+          return offlineSampleDictionary[normalized];
         }
 
+        // 1차: MyMemory API
         const email = (els.mymemoryEmail.value || '').trim();
         const params = new URLSearchParams({
           q: trimmed,
@@ -1302,30 +1302,52 @@
           params.set('de', email);
         }
 
-        const url = `https://api.mymemory.translated.net/get?${params.toString()}`;
+        const myMemoryUrl = `https://api.mymemory.translated.net/get?${params.toString()}`;
         try {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 9000);
-          const res = await fetch(url, { signal: controller.signal });
+          const timeoutId = setTimeout(() => controller.abort(), 7000);
+          const res = await fetch(myMemoryUrl, { signal: controller.signal });
           clearTimeout(timeoutId);
 
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status}`);
-          }
-          const data = await res.json();
-          const translated = data?.responseData?.translatedText;
-          if (typeof translated === 'string' && translated.trim()) {
-            // MyMemory 할당량 초과 안내 문구 감지 시 폴백 표시
-            if (/MYMEMORY WARNING|QUERY LENGTH LIMIT|YOU USED ALL AVAILABLE FREE TRANSLATIONS/i.test(translated)) {
-              return `[번역 한도 초과 - 직접 수정] ${trimmed}`;
+          if (res.ok) {
+            const data = await res.json();
+            const translated = data?.responseData?.translatedText;
+            if (
+              typeof translated === 'string' &&
+              translated.trim() &&
+              !/MYMEMORY WARNING|QUERY LENGTH LIMIT|YOU USED ALL AVAILABLE FREE TRANSLATIONS/i.test(translated)
+            ) {
+              return translated.trim();
             }
-            return translated.trim();
           }
-          throw new Error('번역 결과 비어 있음');
-        } catch (_err) {
-          // 오프라인 또는 CORS/할당량 제한 시 원문 기반 수동 편집 유도 텍스트 반환
-          return `[자동번역 대기 - 직접 입력] ${trimmed}`;
-        }
+        } catch (_e) {}
+
+        // 2차 폴백: 공개 LibreTranslate 엔드포인트
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 7000);
+          const res = await fetch('https://libretranslate.de/translate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              q: trimmed,
+              source: 'en',
+              target: 'ko',
+              format: 'text',
+            }),
+            signal: controller.signal,
+          });
+          clearTimeout(timeoutId);
+          if (res.ok) {
+            const data = await res.json();
+            if (typeof data?.translatedText === 'string' && data.translatedText.trim()) {
+              return data.translatedText.trim();
+            }
+          }
+        } catch (_e) {}
+
+        // 외부 API 응답 실패 시에도 접두사 없이 깔끔하게 원문 유지 (우측 편집기에서 바로 한글 입력 가능)
+        return trimmed;
       }
 
       // Tesseract.js v5 클라이언트 OCR 실행
