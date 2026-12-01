@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>만화·이미지 무료 한영 번역기 (번역 시 그림 보존 수정판)</title>
+  <title>만화·이미지 무료 한영 번역기 v3 (오인식 박스 축소·그림 보호)</title>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Tesseract.js v5 CDN -->
@@ -178,6 +178,14 @@
               class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer"
             >
               + 텍스트 블록 추가
+            </button>
+            <button
+              id="btnHideAllMasks"
+              type="button"
+              class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer"
+              title="그림을 가리는 배경 마스크를 모두 끕니다"
+            >
+              마스크 전체 끄기
             </button>
           </div>
         </div>
@@ -439,6 +447,7 @@
         btnTranslateCurrent: document.getElementById('btnTranslateCurrent'),
         btnTranslateAll: document.getElementById('btnTranslateAll'),
         btnAddBlock: document.getElementById('btnAddBlock'),
+        btnHideAllMasks: document.getElementById('btnHideAllMasks'),
         btnExportJpg: document.getElementById('btnExportJpg'),
         btnExportAllJpg: document.getElementById('btnExportAllJpg'),
         btnExportAllJpgMobile: document.getElementById('btnExportAllJpgMobile'),
@@ -544,6 +553,7 @@
         els.btnTranslateCurrent.disabled = !canEdit;
         els.btnTranslateAll.disabled = !hasPages || state.isBusy;
         els.btnAddBlock.disabled = !canEdit;
+        els.btnHideAllMasks.disabled = !canEdit || !page.blocks.length;
         els.btnExportJpg.disabled = !canEdit;
         els.btnExportAllJpg.disabled = !hasPages || state.isBusy;
         els.btnExportAllJpgMobile.disabled = !hasPages || state.isBusy;
@@ -1339,8 +1349,17 @@
 
         for (const line of lines) {
           const rawText = String(line.text || '').replace(/\s+/g, ' ').trim();
-          // 노이즈 필터링: 최소 2자 이상이고 알파벳/숫자가 포함된 라인만 채택
-          if (rawText.length < 2 || !/[a-zA-Z0-9]/.test(rawText)) continue;
+          // 노이즈 필터링 강화: 만화 그림/효과음/기호 오인식 블록 차단
+          if (rawText.length < 3) continue;
+          const alphaOnly = rawText.replace(/[^a-zA-Z]/g, '');
+          const symbolCount = (rawText.match(/[^a-zA-Z0-9\s.,!?'"]/g) || []).length;
+          // 알파벳이 최소 3자 이상이어야 하며 특수기호 비율이 너무 높으면 제외
+          if (alphaOnly.length < 3) continue;
+          if (symbolCount >= 2 || symbolCount / rawText.length > 0.2) continue;
+
+          // 실제 영단어(2글자 이상 알파벳)가 최소 1개 이상 있는지 확인
+          const words = rawText.split(/\s+/).filter((w) => /[a-zA-Z]{2,}/.test(w));
+          if (words.length === 0) continue;
 
           const bbox = line.bbox || {};
           const x0 = Number(bbox.x0) || 0;
@@ -1348,13 +1367,18 @@
           const x1 = Number(bbox.x1) || x0 + 140;
           const y1 = Number(bbox.y1) || y0 + 40;
 
-          const padX = 12;
-          const padY = 8;
+          const rawW = Math.max(20, x1 - x0);
+          const rawH = Math.max(12, y1 - y0);
+          // 그림 전체를 덮는 과도하게 큰 박스 제외
+          if (rawW > page.width * 0.65 || rawH > page.height * 0.25) continue;
+
+          const padX = 6;
+          const padY = 4;
           const bx = Math.max(0, x0 - padX);
           const by = Math.max(0, y0 - padY);
-          const bw = Math.min(page.width - bx, Math.max(90, x1 - x0 + padX * 2));
-          const bh = Math.min(page.height - by, Math.max(36, y1 - y0 + padY * 2));
-          const suggestedSize = Math.max(14, Math.min(48, Math.round((y1 - y0) * 0.72)));
+          const bw = Math.min(page.width - bx, Math.max(70, rawW + padX * 2));
+          const bh = Math.min(page.height - by, Math.max(28, rawH + padY * 2));
+          const suggestedSize = Math.max(13, Math.min(22, Math.round(rawH * 0.55)));
 
           blocks.push({
             id: uid('blk'),
@@ -1366,7 +1390,7 @@
             koreanText: '',
             fontSize: suggestedSize,
             maskEnabled: true,
-            maskStyle: 'rounded_white',
+            maskStyle: 'soft_sample',
           });
         }
 
@@ -1659,6 +1683,14 @@
         els.btnTranslateCurrent.addEventListener('click', handleTranslateCurrent);
         els.btnTranslateAll.addEventListener('click', handleTranslateAll);
         els.btnAddBlock.addEventListener('click', handleAddBlock);
+        els.btnHideAllMasks.addEventListener('click', () => {
+          const page = getCurrentPage();
+          if (!page || state.isBusy) return;
+          page.blocks.forEach((b) => { b.maskEnabled = false; });
+          renderBlockPanel();
+          drawCanvas();
+          showBanner('현재 페이지의 모든 배경 마스크를 껐습니다.', 'info');
+        });
         els.btnExportJpg.addEventListener('click', handleExportCurrentJpg);
         els.btnExportAllJpg.addEventListener('click', handleExportAllJpg);
         els.btnExportAllJpgMobile.addEventListener('click', handleExportAllJpg);
