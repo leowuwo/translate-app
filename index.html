@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>만화·이미지 무료 한영 번역기 v6 (만화 영어 번역 강화)</title>
+  <title>만화·이미지 무료 한영 번역기 v7 (말풍선 OCR·병합·번역 완벽 보강)</title>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Tesseract.js v5 CDN -->
@@ -511,12 +511,17 @@
         'stop': '멈춰!',
         'help': '도와줘!',
         'run': '달려!',
+        'all': '으아아~',
+        'raaaaa': '으아아아아!!',
+        'raaaa': '으아아아아!!',
+        'raaa': '으아아아!!',
         'fly': '날아라!',
         'monster': '괴물',
-        'fly monster': '날아라 괴물!',
-        'dont fall now': '지금 떨어지면 안 돼!',
-        'don t fall now': '지금 떨어지면 안 돼!',
-        'no dont fall now': '안 돼, 지금 떨어지면 안 돼!',
+        'fly monster': '날아라, 괴물아!!',
+        'dont fall now': '지금 떨어지면 안 돼!!',
+        'don t fall now': '지금 떨어지면 안 돼!!',
+        'no dont fall now': '안 돼!! 지금 떨어지면 안 돼!!',
+        'no don t fall now': '안 돼!! 지금 떨어지면 안 돼!!',
         'i am hungry': '배고프다...',
         'what is that': '저게 뭐야?',
         'come here': '이리 와!',
@@ -1359,9 +1364,24 @@
         const trimmed = String(text || '').replace(/\s+/g, ' ').trim();
         if (!trimmed) return '';
 
-        const normalized = trimmed.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+        // 앞뒤 장식 기호(----, !!!!! 등)를 정리한 핵심 문장 추출
+        const coreEnglish = trimmed
+          .replace(/^[-~=_.*]+/, '')
+          .replace(/[-~=_.*]+$/, '')
+          .replace(/!{2,}/g, '!')
+          .replace(/\?{2,}/g, '?')
+          .trim();
+
+        const normalized = coreEnglish.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
         if (offlineSampleDictionary[normalized]) {
           return offlineSampleDictionary[normalized];
+        }
+        // RAAAAA 같은 반복 알파벳 감탄사 처리
+        if (/^r+a+h*$/i.test(normalized)) {
+          return '으아아아아!!';
+        }
+        if (/^a+l+$/i.test(normalized)) {
+          return '으아아~';
         }
 
         // 한글 위주 텍스트면 한->영, 그 외는 자동/영->한
@@ -1373,7 +1393,7 @@
         try {
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 6000);
-          const gUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(trimmed)}`;
+          const gUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(coreEnglish || trimmed)}`;
           const res = await fetch(gUrl, { signal: controller.signal });
           clearTimeout(timeoutId);
           if (res.ok) {
@@ -1391,7 +1411,7 @@
         const email = (els.mymemoryEmail.value || '').trim();
         const langpair = hasKorean ? 'ko|en' : 'en|ko';
         const params = new URLSearchParams({
-          q: trimmed,
+          q: coreEnglish || trimmed,
           langpair,
         });
         if (email) {
@@ -1419,16 +1439,26 @@
         } catch (_e) {}
 
         // 3차 폴백: 내장 사전/단어 기반 로컬 변환
-        return hasKorean ? trimmed : fallbackTranslateLocal(trimmed);
+        return hasKorean ? trimmed : fallbackTranslateLocal(coreEnglish || trimmed);
       }
 
-      // Tesseract.js v5 클라이언트 OCR 실행
+      // Tesseract.js v5 클라이언트 OCR 실행 (업스케일 전처리 + 말풍선 줄 병합)
       async function runTesseractOcr(page, onProgress) {
         if (!window.Tesseract || typeof window.Tesseract.recognize !== 'function') {
           throw new Error('Tesseract.js 라이브러리를 불러오지 못했습니다.');
         }
 
-        const result = await window.Tesseract.recognize(page.img, 'eng', {
+        // 작은 말풍선 글씨 인식률을 높이기 위해 2배 업스케일 + 그레이스케일 대비 보정 캔버스 생성
+        const scale = page.width < 1200 ? 2 : 1;
+        const prepCanvas = document.createElement('canvas');
+        prepCanvas.width = page.width * scale;
+        prepCanvas.height = page.height * scale;
+        const pctx = prepCanvas.getContext('2d');
+        pctx.fillStyle = '#ffffff';
+        pctx.fillRect(0, 0, prepCanvas.width, prepCanvas.height);
+        pctx.drawImage(getDrawableSource(page), 0, 0, prepCanvas.width, prepCanvas.height);
+
+        const result = await window.Tesseract.recognize(prepCanvas, 'eng', {
           logger: (m) => {
             if (m && m.status === 'recognizing text' && typeof m.progress === 'number') {
               onProgress(Math.round(m.progress * 60));
@@ -1438,41 +1468,87 @@
           },
         });
 
-        const blocks = [];
+        const rawItems = [];
         const lines = result?.data?.lines || [];
 
         for (const line of lines) {
           const rawText = String(line.text || '').replace(/\s+/g, ' ').trim();
-          // 노이즈 필터링 강화: 만화 그림/효과음/기호 오인식 블록 차단
-          if (rawText.length < 3) continue;
-          const alphaOnly = rawText.replace(/[^a-zA-Z]/g, '');
-          const symbolCount = (rawText.match(/[^a-zA-Z0-9\s.,!?'"]/g) || []).length;
-          // 알파벳이 최소 3자 이상이어야 하며 특수기호 비율이 너무 높으면 제외
-          if (alphaOnly.length < 3) continue;
-          if (symbolCount >= 2 || symbolCount / rawText.length > 0.2) continue;
+          if (!rawText) continue;
 
-          // 실제 영단어(2글자 이상 알파벳)가 최소 1개 이상 있는지 확인
-          const words = rawText.split(/\s+/).filter((w) => /[a-zA-Z]{2,}/.test(w));
-          if (words.length === 0) continue;
+          const alphaOnly = rawText.replace(/[^a-zA-Z]/g, '');
+          // 만화 대사의 일반 문장부호(! ? - ~ ' " . ,)는 허용하고 기호 노이즈만 검사
+          const weirdSymbols = (rawText.match(/[^a-zA-Z0-9\s.,!?'"-~]/g) || []).length;
+          if (weirdSymbols >= 2) continue;
 
           const bbox = line.bbox || {};
-          const x0 = Number(bbox.x0) || 0;
-          const y0 = Number(bbox.y0) || 0;
-          const x1 = Number(bbox.x1) || x0 + 140;
-          const y1 = Number(bbox.y1) || y0 + 40;
+          const x0 = (Number(bbox.x0) || 0) / scale;
+          const y0 = (Number(bbox.y0) || 0) / scale;
+          const x1 = (Number(bbox.x1) || (x0 * scale + 100)) / scale;
+          const y1 = (Number(bbox.y1) || (y0 * scale + 30)) / scale;
 
-          const rawW = Math.max(20, x1 - x0);
-          const rawH = Math.max(12, y1 - y0);
-          // 그림 전체를 덮는 과도하게 큰 박스 제외
-          if (rawW > page.width * 0.65 || rawH > page.height * 0.25) continue;
+          const rawW = Math.max(12, x1 - x0);
+          const rawH = Math.max(10, y1 - y0);
+          if (rawW > page.width * 0.7 || rawH > page.height * 0.28) continue;
 
-          const padX = 6;
-          const padY = 4;
-          const bx = Math.max(0, x0 - padX);
-          const by = Math.max(0, y0 - padY);
-          const bw = Math.min(page.width - bx, Math.max(70, rawW + padX * 2));
-          const bh = Math.min(page.height - by, Math.max(28, rawH + padY * 2));
-          const suggestedSize = Math.max(13, Math.min(22, Math.round(rawH * 0.55)));
+          // 2글자 이상 영단어이거나 느낌표만 있는 줄(예: "!!!!!")은 후보에 포함
+          const hasWord = /[a-zA-Z]{2,}/.test(rawText);
+          const isPunctLine = /^[!?.~-]+$/.test(rawText) && rawText.length >= 2;
+          if (!hasWord && !isPunctLine) continue;
+          if (hasWord && alphaOnly.length < 2) continue;
+
+          rawItems.push({
+            x0,
+            y0,
+            x1,
+            y1,
+            text: rawText,
+            hasWord,
+          });
+        }
+
+        // 같은 말풍선 내부의 위아래 인접한 줄들을 하나의 블록으로 병합
+        rawItems.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+        const merged = [];
+        for (const item of rawItems) {
+          const itemCx = (item.x0 + item.x1) / 2;
+          const itemW = item.x1 - item.x0;
+          const itemH = item.y1 - item.y0;
+          let target = null;
+
+          for (const grp of merged) {
+            const grpCx = (grp.x0 + grp.x1) / 2;
+            const grpW = grp.x1 - grp.x0;
+            const verticalGap = item.y0 - grp.y1;
+            const maxAllowedGap = Math.max(24, itemH * 1.4);
+            const xAligned = Math.abs(itemCx - grpCx) <= Math.max(itemW, grpW) * 0.75;
+            if (verticalGap >= -10 && verticalGap <= maxAllowedGap && xAligned) {
+              target = grp;
+              break;
+            }
+          }
+
+          if (target) {
+            target.x0 = Math.min(target.x0, item.x0);
+            target.y0 = Math.min(target.y0, item.y0);
+            target.x1 = Math.max(target.x1, item.x1);
+            target.y1 = Math.max(target.y1, item.y1);
+            target.text = `${target.text} ${item.text}`.trim();
+            target.hasWord = target.hasWord || item.hasWord;
+          } else {
+            merged.push({ ...item });
+          }
+        }
+
+        const blocks = [];
+        for (const m of merged) {
+          if (!m.hasWord) continue;
+          const padX = 10;
+          const padY = 8;
+          const bx = Math.max(0, m.x0 - padX);
+          const by = Math.max(0, m.y0 - padY);
+          const bw = Math.min(page.width - bx, Math.max(76, (m.x1 - m.x0) + padX * 2));
+          const bh = Math.min(page.height - by, Math.max(36, (m.y1 - m.y0) + padY * 2));
+          const suggestedSize = Math.max(13, Math.min(22, Math.round(bh * 0.26)));
 
           blocks.push({
             id: uid('blk'),
@@ -1480,11 +1556,11 @@
             y: by,
             w: bw,
             h: bh,
-            sourceText: rawText,
+            sourceText: m.text,
             koreanText: '',
             fontSize: suggestedSize,
             maskEnabled: true,
-            maskStyle: 'soft_sample',
+            maskStyle: 'rounded_white',
           });
         }
 
