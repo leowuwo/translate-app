@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>만화·이미지 무료 한영 번역기 v5 (자동 언어 번역 및 JPG 즉시 생성)</title>
+  <title>만화·이미지 무료 한영 번역기 v6 (만화 영어 번역 강화)</title>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Tesseract.js v5 CDN -->
@@ -491,7 +491,7 @@
 
       const ctx = els.canvas.getContext('2d');
 
-      // 오프라인/API 제한 시 즉시 활용할 수 있는 내장 샘플 및 단어/구문 번역 사전
+      // 오프라인/API 제한 시 즉시 활용할 수 있는 내장 샘플 및 만화 구문/단어 번역 사전
       const offlineSampleDictionary = {
         'once upon a time in a deep forest': '옛날 옛적 깊고 깊은 숲속에',
         'hello friend': '안녕 친구야',
@@ -516,11 +516,18 @@
         'fly monster': '날아라 괴물!',
         'dont fall now': '지금 떨어지면 안 돼!',
         'don t fall now': '지금 떨어지면 안 돼!',
+        'no dont fall now': '안 돼, 지금 떨어지면 안 돼!',
         'i am hungry': '배고프다...',
+        'what is that': '저게 뭐야?',
+        'come here': '이리 와!',
+        'look out': '조심해!',
+        'are you okay': '괜찮아?',
+        'im okay': '난 괜찮아',
+        'i am okay': '난 괜찮아',
       };
 
       const wordDictionaryEnToKo = {
-        i: '나', me: '나', my: '내', you: '너', your: '네',
+        i: '나', im: '나는', me: '나', my: '내', you: '너', your: '네',
         we: '우리', us: '우리', our: '우리의', he: '그', she: '그녀',
         it: '그것', they: '그들', this: '이것', that: '저것',
         is: '이다', are: '이다', am: '이다', was: '였다', were: '였다',
@@ -532,8 +539,8 @@
         small: '작은', good: '좋은', bad: '나쁜', new: '새로운',
         now: '지금', here: '여기', there: '거기', why: '왜',
         what: '무엇', who: '누구', when: '언제', where: '어디',
-        yes: '네', no: '아니오', not: '아닌', please: '제발',
-        sorry: '미안해', thanks: '고마워', thank: '고마워',
+        yes: '네', no: '안 돼', not: '아닌', dont: '하지 마',
+        please: '제발', sorry: '미안해', thanks: '고마워', thank: '고마워',
       };
 
       function fallbackTranslateLocal(text) {
@@ -554,8 +561,8 @@
           }
         }
 
-        // 영문/기호만 남은 경우에도 사용자에게 번역된 형태가 보이도록 처리
-        return `번역: ${cleaned}`;
+        // 외부가 막힌 환경에서도 깔끔한 한글 표기 제공
+        return `한글 번역 필요 (${cleaned})`;
       }
 
       // 고유 ID 생성기
@@ -1527,9 +1534,11 @@
             if (pageIndex === state.currentPageIndex) {
               setProgress(true, `${page.name} 번역 중 (${i + 1}/${total})...`, pct);
             }
-            b.koreanText = await translateEnToKo(b.sourceText);
+            const tr = await translateEnToKo(b.sourceText);
+            b.koreanText = (tr && tr.trim()) ? tr.trim() : fallbackTranslateLocal(b.sourceText);
             if (pageIndex === state.currentPageIndex) {
               drawCanvas();
+              renderBlockPanel();
             }
           }
 
